@@ -419,16 +419,25 @@ def keyword_matches(text: str, keyword: str) -> str | None:
     return candidate
 
 def strip_route_prefix(text: str, keyword: str, mode: str) -> str:
-    """Remove the route keyword according to the Webhook's strip mode."""
+    """Remove the route keyword according to the Webhook's strip mode.
+
+    `keyword` keeps the separator exactly as the sender wrote it; only
+    `keyword_and_separator` removes one separator character and at most one
+    following space. The rest of the message whitespace is preserved.
+    """
     if mode == STRIP_NONE:
         return text
     candidate = text.lstrip()
     rest = candidate[len(keyword):]
     if mode == STRIP_KEYWORD:
-        return rest.lstrip()
-    if rest[:1] == ":" or (rest[:1] and rest[0].isspace()):
+        return rest
+    if rest[:1] == ":":
         rest = rest[1:]
-    return rest.lstrip()
+    elif rest[:1] and rest[0].isspace():
+        rest = rest[1:]
+    if rest[:1] == " ":
+        rest = rest[1:]
+    return rest
 
 def route_inbound(text: str, webhooks) -> tuple | None:
     """Choose the one enabled Webhook for an Inbound SMS.
@@ -746,6 +755,7 @@ class WebhookDispatcher:
         self._stop = threading.Event()
         self._outbox: OrderedDict = OrderedDict()
         self._lanes: OrderedDict = OrderedDict()
+        self._last_reconcile = 0.0
         self._load_outbox()
         self._thread = threading.Thread(
             target=self._run,
@@ -924,6 +934,56 @@ class WebhookDispatcher:
 
     ## Worker
 
+    def _reconcile_targets(self):
+        """Fail queued deliveries whose Webhook is gone or disabled.
+
+        This must not wait for the record's retry deadline, or a disabled
+        target would keep occupying global Outbox capacity for up to an hour
+        and a quick re-enable could revive deliveries that should have failed.
+        """
+        now = time.time()
+        if now - self._last_reconcile < 0.2:
+            return
+        self._last_reconcile = now
+        try:
+            with open(self.config_path, "r", encoding="utf-8") as cf:
+                app_config = json.load(cf)
+        except Exception:
+            # A missing or unreadable config must not discard pending work;
+            # delivery-time checks still handle it.
+            return
+        if not isinstance(app_config, dict):
+            return
+        config = normalize_app_webhook_config(app_config)
+        live = {
+            webhook["id"]: webhook for webhook in config["webhooks"]
+        }
+        failed = []
+        with self._lock:
+            for webhook_id in list(self._lanes.keys()):
+                webhook = live.get(webhook_id)
+                if webhook is not None and webhook["enabled"]:
+                    continue
+                error = (
+                    "webhook removed" if webhook is None
+                    else "webhook disabled"
+                )
+                lane = self._lanes.pop(webhook_id, None) or deque()
+                while lane:
+                    delivery_id = lane.popleft()
+                    record = self._outbox.pop(delivery_id, None)
+                    if record is not None:
+                        failed.append((record, error))
+            if failed:
+                self._persist_outbox()
+        for record, error in failed:
+            self._write_status(record, False, None, error)
+            self.log(
+                f"Webhook {record.get('event')} "
+                f"({record.get('delivery_id')}) to "
+                f"{record.get('webhook_id')} dropped: {error}"
+            )
+
     def _next_due_record(self) -> tuple:
         """Return the next due record and the soonest future due time.
 
@@ -953,6 +1013,7 @@ class WebhookDispatcher:
 
     def _run(self):
         while not self._stop.is_set():
+            self._reconcile_targets()
             record, soonest = self._next_due_record()
             if record is None:
                 if soonest is None:

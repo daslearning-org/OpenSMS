@@ -657,10 +657,21 @@ class OpenSmsApp(MDApp):
 
     ## Settings sections
     def save_settings(self, instance=None, control_txt="none"):
-        boot = None
         if control_txt == "switch":
             boot = not self.config_template["boot"]
-        form = self.read_settings_form(boot=boot)
+            saved = self.persist_local_settings({"boot": boot})
+            if saved is None:
+                self.root.ids.settings_scr.ids.auto_start_sw.active = (
+                    self.config_template["boot"]
+                )
+                return
+            self.config_template = dict(saved)
+            self.boot_loaded = bool(saved.get("boot"))
+            Clock.schedule_once(lambda dt: self.show_toast_msg(
+                "Auto start " + ("enabled" if boot else "disabled")
+            ))
+            return
+        form = self.read_settings_form()
         if form is None:
             return
         if not self.persist_settings_form(form):
@@ -695,6 +706,7 @@ class OpenSmsApp(MDApp):
         if boot_value != self.boot_loaded:
             form["boot"] = boot_value
         form["webhooks"] = [card.read() for card in self.webhook_cards]
+        form["revision"] = settingsSvc.get_revision(self.config_template)
         return form
 
     def persist_settings_form(self, form):
@@ -709,6 +721,14 @@ class OpenSmsApp(MDApp):
         """Save local fields, reporting validation errors on Kivy's thread."""
         try:
             return settingsSvc.save_local_settings(self.app_config, form)
+        except settingsSvc.SettingsRevisionConflict:
+            Clock.schedule_once(lambda dt: self.show_toast_msg(
+                "Settings changed elsewhere — reloaded", is_error=True
+            ))
+            Clock.schedule_once(
+                lambda dt: self.reload_settings_config()
+            )
+            return None
         except settingsSvc.SettingsValidationError as exc:
             message = str(exc)
             self._expand_error_card(message)
@@ -881,6 +901,7 @@ class OpenSmsApp(MDApp):
         secret = card.ids.secret_inp.text or ""
         if (
             not secret
+            and not card.secret_cleared
             and card.webhook.get("id")
             and card.webhook.get("secret_set")
         ):

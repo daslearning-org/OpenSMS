@@ -237,9 +237,27 @@ class WebhookSvcTests(unittest.TestCase):
         )
         self.assertEqual(
             webhookSvc.strip_route_prefix(
-                "#sales hi", "#sales", "keyword_and_separator"
+                "#sales hello", "#sales", "keyword"
             ),
-            "hi",
+            " hello",
+        )
+        self.assertEqual(
+            webhookSvc.strip_route_prefix(
+                "#sales    hello", "#sales", "keyword"
+            ),
+            "    hello",
+        )
+        self.assertEqual(
+            webhookSvc.strip_route_prefix(
+                "#sales:   hello", "#sales", "keyword_and_separator"
+            ),
+            "  hello",
+        )
+        self.assertEqual(
+            webhookSvc.strip_route_prefix(
+                "#sales  hello", "#sales", "keyword_and_separator"
+            ),
+            "hello",
         )
 
     def test_sender_allowlist_normalizes_numbers_and_sender_ids(self):
@@ -946,6 +964,55 @@ class WebhookSvcTests(unittest.TestCase):
             lambda: dispatcher.pending_for("wh_good") == 0, timeout=5
         ))
         self.assertEqual(dispatcher.pending_for("wh_bad"), 1)
+
+    def test_disabling_a_target_fails_its_backing_off_records(self):
+        self.write_live_webhook(max_attempts=3, backoff=[30])
+        self.target.queue_statuses(500)
+        dispatcher = self.make_dispatcher(backoff=None)
+        dispatcher.enqueue(webhookSvc.build_inbound_payload({
+            "from": "x", "text": "y",
+        }))
+        self.assertTrue(wait_for(lambda: self.target.count == 1, timeout=3))
+
+        self.write_config(enabled=False)
+        self.assertTrue(wait_for(
+            lambda: dispatcher.pending_count() == 0, timeout=3
+        ))
+        status = self.wait_for_status()
+        self.assertFalse(status["ok"])
+        self.assertEqual(status["error"], "webhook disabled")
+
+        self.write_config(enabled=True)
+        time.sleep(1)
+        self.assertEqual(self.target.count, 1)
+        self.assertEqual(dispatcher.pending_count(), 0)
+
+    def test_deleting_a_target_drops_its_backing_off_records(self):
+        self.write_multi_config([
+            {
+                "id": "wh_gone",
+                "enabled": True,
+                "url": self.target.url,
+                "secret": "",
+                "keyword": "",
+                "strip_prefix": "keyword_and_separator",
+                "allowed_senders": [],
+            },
+        ], max_attempts=3, backoff=[30])
+        self.target.queue_statuses(500)
+        dispatcher = self.make_dispatcher(backoff=None)
+        dispatcher.enqueue(webhookSvc.build_inbound_payload({
+            "from": "x", "text": "y",
+        }))
+        self.assertTrue(wait_for(lambda: self.target.count == 1, timeout=3))
+
+        self.write_multi_config([])
+        self.assertTrue(wait_for(
+            lambda: dispatcher.pending_count() == 0, timeout=3
+        ))
+        status = self.wait_for_status()
+        self.assertFalse(status["ok"])
+        self.assertEqual(status["error"], "webhook removed")
 
     ## Inbox spool
 

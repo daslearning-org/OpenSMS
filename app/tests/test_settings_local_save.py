@@ -103,6 +103,7 @@ class LocalSaveTestCase(unittest.TestCase):
         form = {
             "port": writable["port"],
             "boot": writable["boot"],
+            "revision": current["revision"],
             "webhooks": self.writable_webhooks(current),
         }
         form.update(overrides)
@@ -281,10 +282,9 @@ class LocalSaveMergeTests(LocalSaveTestCase):
 
 class StaleSettingsFormRegressionTests(LocalSaveTestCase):
 
-    def test_saving_a_stale_form_preserves_remote_target_and_retry_policy(self):
-        # The screen snapshots only edited fields before the remote write. It
-        # is not reloaded before this stale form is saved.
-        stale_form = {"port": 9393}
+    def test_a_stale_full_save_is_rejected(self):
+        current = settingsSvc.load_settings(self.config_path)
+        stale_form = self.screen_form(current, port=9393)
         self.write_remote_settings(
             webhook={
                 "url": "https://remote-after-open.example.lan/hooks/opensms",
@@ -296,24 +296,41 @@ class StaleSettingsFormRegressionTests(LocalSaveTestCase):
                 "capacity": 300,
             },
         )
+        before = self.read_config()
 
-        saved = settingsSvc.save_local_settings(self.config_path, stale_form)
+        with self.assertRaises(settingsSvc.SettingsRevisionConflict):
+            settingsSvc.save_local_settings(self.config_path, stale_form)
 
-        self.assertEqual(saved["revision"], 5)
-        self.assertEqual(saved["port"], 9393)
-        webhook = saved["webhooks"][0]
+        self.assertEqual(self.read_config(), before)
+        self.assertEqual(before["revision"], 4)
         self.assertEqual(
-            webhook["url"], "https://remote-after-open.example.lan/hooks/opensms"
+            before["webhooks"][0]["url"],
+            "https://remote-after-open.example.lan/hooks/opensms",
+        )
+        self.assertEqual(before["webhook_delivery"]["timeout"], 11)
+        self.assertEqual(self.tmp_files(), [])
+
+    def test_a_save_without_a_revision_still_keeps_remote_webhook_changes(self):
+        # The auto-start switch and permission flow deliberately write only
+        # their own field, without a Revision, and must not replace cards.
+        self.write_remote_settings(
+            webhook={
+                "url": "https://remote-after-open.example.lan/hooks/opensms",
+            },
+            delivery={"timeout": 11},
+        )
+
+        saved = settingsSvc.save_local_settings(
+            self.config_path, {"boot": True}
+        )
+
+        self.assertTrue(saved["boot"])
+        self.assertEqual(
+            saved["webhooks"][0]["url"],
+            "https://remote-after-open.example.lan/hooks/opensms",
         )
         self.assertEqual(saved["webhook_delivery"]["timeout"], 11)
-        self.assertEqual(saved["webhook_delivery"]["max_attempts"], 6)
-        self.assertEqual(saved["webhook_delivery"]["backoff"], [2, 4, 8])
-        self.assertEqual(saved["webhook_delivery"]["capacity"], 300)
-        self.assertEqual(webhook["secret"], "remote-secret")
-        self.assertEqual(saved["unknown_top_level"], "internal")
-        self.assertEqual(webhook["unknown_webhook"], "internal")
-        self.assertEqual(self.read_config(), saved)
-        self.assertEqual(self.tmp_files(), [])
+        self.assertEqual(saved["webhooks"][0]["secret"], "remote-secret")
 
     def test_an_invalid_stale_form_rejects_the_whole_save(self):
         stale_form = {"port": settingsSvc.PORT_MIN - 1}

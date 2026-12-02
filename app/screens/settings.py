@@ -358,6 +358,7 @@ class WebhookCard(MDBoxLayout):
     expand_text = StringProperty("Hide")
     strip_label = StringProperty(STRIP_LABELS[DEFAULT_STRIP_MODE])
     secret_label = StringProperty("Signing secret (optional)")
+    secret_cleared = BooleanProperty(False)
 
     def __init__(self, app, webhook, index=0, **kwargs):
         self.app = app
@@ -368,7 +369,6 @@ class WebhookCard(MDBoxLayout):
         )
         if self._strip_mode not in STRIP_MODES:
             self._strip_mode = DEFAULT_STRIP_MODE
-        self._secret_cleared = False
         self._strip_menu = None
         self._secret_set = bool(self.webhook.get("secret_set"))
         super().__init__(**kwargs)
@@ -434,7 +434,7 @@ class WebhookCard(MDBoxLayout):
 
     def clear_secret(self):
         self.ids.secret_inp.text = ""
-        self._secret_cleared = True
+        self.secret_cleared = True
         self.secret_label = "Signing secret (will be removed on Save)"
 
     def read(self) -> dict:
@@ -451,7 +451,7 @@ class WebhookCard(MDBoxLayout):
         secret = self.ids.secret_inp.text or ""
         if secret:
             entry["secret"] = secret
-        elif self._secret_cleared:
+        elif self.secret_cleared:
             entry["secret"] = ""
         return entry
 
