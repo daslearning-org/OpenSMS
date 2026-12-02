@@ -1,9 +1,10 @@
 # Remote Settings & Control API
 
-**Status:** implemented; ships as `1.2.0`.
+**Status:** implemented; ships as `1.3.0` (1.2.0 remote API plus multi-Webhook
+routing).
 **Supersedes:** the handoff brief of 2026-11-26.
-**Baseline:** `develop` at `f3c7ba1`, app version `1.1.0`.
-**Target:** ship as `1.2.0`; PRs go to `develop` (see `CONTRIBUTE.md`).
+**Baseline:** `develop` at `12d8fd3`, app version `1.2.0`.
+**Target:** ship as `1.3.0`; PRs go to `develop` (see `CONTRIBUTE.md`).
 
 This document is the implementation description. It replaces the pasted handoff
 brief, corrects three claims in it that do not match the code, and settles the
@@ -15,14 +16,14 @@ questions the brief left open.
 
 An SMS proxy server on the LAN owns blocking and forwarding rules and needs to
 operate the phone without anyone touching it. Today OpenSMS exposes
-`POST /sms/` and forwards inbound SMS to a webhook, but every setting lives
-behind the KivyMD Settings screen.
+`POST /sms/` and forwards inbound SMS to one or more Webhooks, but every setting
+lives behind the KivyMD Settings screen.
 
 Deliver a bearer-authenticated JSON API, served by the FastAPI app that already
 runs inside the Android foreground service, that lets the proxy:
 
-- read and write the writable settings (port, launch behaviour, webhook target,
-  secret, retry policy);
+- read and write the writable settings (port, launch behaviour, Webhook list,
+  per-Webhook secrets and routing rules, shared retry policy);
 - read health and status;
 - test the webhook;
 - restart the API server after a port change;
@@ -111,11 +112,29 @@ Other facts that constrain the work:
 | D13 | Bump `__version__` to `1.2.0`, add a CHANGELOG entry, one ADR (`0002`), glossary terms, README section. | The tag is derived from `config.py`; docs are the repo's existing habit. |
 | D14 | Baseline is `develop` at `f3c7ba1`. `0756bdc` is the `v1.1.0` merge into `main` and is **not** an ancestor of this line. | The brief's "verify against 0756bdc" is unverifiable here. |
 
+### 4.1 1.3.0 multi-Webhook decisions
+
+| # | Decision | Why |
+|---|---|---|
+| D15 | Replace the single `webhook` object with a `webhooks` array; move retry policy to top-level `webhook_delivery`. | Retry policy is shared by every target; a target owns only its URL, secret, and routing rule. |
+| D16 | Migrate a legacy `config.json` `webhook` object to a one-element array with id `wh_legacy` on load; the next write persists the new shape. Never bump the Revision on load. | Existing installs keep working, including pending Outbox records. |
+| D17 | `PUT /api/settings` keeps accepting the legacy single `webhook` body for one release, but not combined with `webhooks`/`webhook_delivery`; the shim reuses the first existing id. | Protects existing scripts while the new contract lands. Deprecated; removal targeted at 1.4.0. |
+| D18 | With exactly one enabled Webhook, keyword routing and prefix stripping are ignored and the full text is delivered. With two or more, exactly one target is chosen: unique case-insensitive prefix keyword, then the single catch-all (empty keyword). | The single-target case needs no routing and must behave like 1.2.0. Exactly-one avoids duplicate deliveries. |
+| D19 | A keyword matches only at the start after optional whitespace, followed by `:`, whitespace, or end-of-message. Keywords are unique across all entries, including disabled ones. | `#sales` must not match `#salesforce`; uniqueness keeps routing deterministic. |
+| D20 | Per-Webhook `strip_prefix` is `none`, `keyword`, or `keyword_and_separator`; stripping affects only the payload `text`, never matching. | The receiver chooses how much of the route prefix remains. |
+| D21 | `allowed_senders` is a per-Webhook list; empty means all. Numeric senders compare by digits, alphanumeric sender IDs case-insensitively. A blocked sender is dropped, with no fallback to the catch-all. | The route decision comes first; silently rerouting a blocked sender would defeat the allowlist. |
+| D22 | The Outbox stays one persisted file but is partitioned into per-target FIFO lanes processed by one round-robin worker. Capacity is global drop-oldest. | A target in backoff must not block deliveries to the other targets, and per-target order still matters. |
+| D23 | Each target delivery gets its own `delivery_id`; status is stored per Webhook id; `GET /api/status` returns a `webhooks` array. | Text may differ after stripping, and each HTTP request is its own Delivery. |
+| D24 | Delivery adds `X-OpenSMS-Webhook-Id`; the JSON payload keys are unchanged. | Receivers can identify the route without depending on stripped text. |
+| D25 | Limits: 20 Webhooks, 32-character keyword, 64-character name, 100 allowlist entries per Webhook. | Bounds the Settings screen and the per-entry validation cost. |
+
 ---
 
 ## 5. Vocabulary
 
-See `GLOSSARY.md`: **Settings**, **Revision**, **Scope**, **API key**,
+See `GLOSSARY.md`: **Webhook**, **Webhook delivery**, **Webhook target**,
+**Route keyword**, **Catch-all Webhook**, **Sender allowlist**, **Delivery
+policy**, **Outbox lane**, **Settings**, **Revision**, **Scope**, **API key**,
 **Restart**. **Outbox** remains webhook-only.
 
 ---
@@ -156,7 +175,7 @@ See `GLOSSARY.md`: **Settings**, **Revision**, **Scope**, **API key**,
 ### 6.2 `GET /api/health`
 
 ```json
-{"status": "ok", "version": "1.2.0", "platform": "android", "uptime_s": 812}
+{"status": "ok", "version": "1.3.0", "platform": "android", "uptime_s": 812}
 ```
 
 `uptime_s` is seconds since the current `PosiApiServer` instance started; `0`
@@ -166,7 +185,7 @@ when unknown. `platform` comes from `get_os_platform()`.
 
 ```json
 {
-  "version": "1.2.0",
+  "version": "1.3.0",
   "api": {"running": true, "port": 9292, "bound_port": 9292, "uptime_s": 812},
   "service": {"server": "started", "serial": "none", "provider": "none"},
   "config": {"port": 9292, "boot": true, "revision": 7},
@@ -174,18 +193,23 @@ when unknown. `platform` comes from `get_os_platform()`.
     "wifi": [{"interface": "wlan0", "ip": "192.168.1.50"}],
     "ethernet": []
   },
-  "webhook": {
-    "enabled": true,
-    "url_host": "proxy.example.lan",
-    "secret_set": true,
-    "outbox_pending": 0,
-    "outbox_capacity": 100,
-    "last_delivery": {
-      "ok": true, "event": "sms.received", "delivery_id": "...",
-      "http_status": 204, "attempts": 1, "error": null,
-      "at": "2026-11-26T12:34:56+01:00"
+  "webhooks": [
+    {
+      "id": "wh_5b581975",
+      "name": "Proxy",
+      "enabled": true,
+      "url_host": "proxy.example.lan",
+      "secret_set": true,
+      "pending": 0,
+      "last_delivery": {
+        "ok": true, "event": "sms.received", "delivery_id": "...",
+        "http_status": 204, "attempts": 1, "error": null,
+        "at": "2026-11-26T12:34:56+01:00"
+      }
     }
-  },
+  ],
+  "outbox_pending": 0,
+  "outbox_capacity": 100,
   "warnings": []
 }
 ```
@@ -200,16 +224,21 @@ Rules:
 - `service`: `resp.json` values, `"unknown"` individually if absent/unreadable.
 - `network`: `get_network_ips()`; any failure yields empty lists and adds
   `{"code": "network_unavailable"}`.
-- `webhook.url_host`: `urlparse(url).hostname`, `null` if empty. Never path,
-  query, or credentials.
-- `last_delivery`: `null` when no status file. Credentialed target URLs and
-  details of the current target are scrubbed from its error text.
-- `outbox_pending`: provider value, `null` when unavailable.
+- `webhooks`: one entry per configured Webhook, in Settings order.
+  `url_host` is `urlparse(url).hostname`, `null` if empty or invalid. Never
+  path, query, or credentials. `pending` is the number of deliveries for that
+  target, `0` when unavailable.
+- `last_delivery`: `null` when no status exists for that Webhook. Credentialed
+  target URLs and details of the current target are scrubbed from its error
+  text.
+- `outbox_pending`: global provider value, `null` when unavailable.
 - `warnings` is always an array. Codes:
-  - `webhook_disabled` — accepted but every new Inbound SMS is discarded, with
-    a message saying exactly that.
-  - `webhook_url_invalid` — enabled with a target that fails
-    `is_valid_target`.
+  - `webhook_disabled` — no Webhook is enabled, so every new Inbound SMS is
+    discarded, with a message saying exactly that.
+  - `webhook_url_invalid` — one enabled Webhook has a target that fails
+    `is_valid_target`; the warning carries its `webhook_id`.
+  - `webhook_unrouted` — two or more Webhooks are enabled and no catch-all
+    exists, so SMS that match no keyword are discarded.
   - `outbox_near_capacity` — `pending >= 0.8 * capacity`.
 
 ### 6.4 `GET /api/settings`
@@ -220,22 +249,31 @@ Rules:
   "settings": {
     "port": 9292,
     "boot": true,
-    "webhook": {
-      "enabled": true,
-      "url": "https://proxy.example.lan/hooks/opensms",
-      "secret_set": true,
+    "webhook_delivery": {
       "timeout": 10,
       "max_attempts": 3,
       "backoff": [5, 30],
       "capacity": 100
-    }
+    },
+    "webhooks": [
+      {
+        "id": "wh_5b581975",
+        "name": "Proxy",
+        "enabled": true,
+        "url": "https://proxy.example.lan/hooks/opensms",
+        "secret_set": true,
+        "keyword": "#proxy",
+        "strip_prefix": "keyword_and_separator",
+        "allowed_senders": ["+14155552671"]
+      }
+    ]
   }
 }
 ```
 
-Never include `permissions`, `app`, or the raw secret. If a stored legacy
-target contains URL userinfo, `webhook.url` is returned with that userinfo
-removed; the persisted value remains unchanged and invalid for forwarding.
+Never include `permissions`, `app`, or any raw secret. If a stored target
+contains URL userinfo, that entry's `url` is returned with the userinfo removed;
+the persisted value remains unchanged and invalid for forwarding.
 
 ### 6.5 `PUT /api/settings`
 
@@ -244,24 +282,40 @@ removed; the persisted value remains unchanged and invalid for forwarding.
   "revision": 7,
   "port": 9292,
   "boot": true,
-  "webhook": {
-    "enabled": true,
-    "url": "https://proxy.example.lan/hooks/opensms",
-    "secret": "new-shared-secret",
+  "webhook_delivery": {
     "timeout": 10,
     "max_attempts": 3,
     "backoff": [5, 30],
     "capacity": 100
-  }
+  },
+  "webhooks": [
+    {
+      "id": "wh_5b581975",
+      "name": "Proxy",
+      "enabled": true,
+      "url": "https://proxy.example.lan/hooks/opensms",
+      "secret": "new-shared-secret",
+      "keyword": "#proxy",
+      "strip_prefix": "keyword_and_separator",
+      "allowed_senders": ["+14155552671"]
+    }
+  ]
 }
 ```
 
-Required: `port`, `boot`, `webhook` and all webhook fields except `secret`.
-Optional: `revision`, `webhook.secret`.
+Required: `port`, `boot`, `webhook_delivery` and all four delivery fields, and
+`webhooks` (the array may be empty). For each entry, required: `enabled`, `url`,
+`keyword`, `strip_prefix`, `allowed_senders`. Optional per entry: `id`, `name`,
+`secret`.
 
-Secret sentinel:
+The array is a **full replacement**: entries with an `id` update that Webhook,
+entries without an `id` are created, and an omitted entry is deleted. Server ids
+are opaque and immutable (`wh_` + 8 lowercase hex). An unknown or duplicate id
+is a `422`.
 
-- omitted → keep the stored secret
+Secret sentinel, per entry:
+
+- omitted → keep the stored secret for that id
 - `""` → clear it
 - non-empty string → replace it (max 256 characters)
 
@@ -271,15 +325,25 @@ Validation:
 |---|---|---|
 | `port` | integer, `1025 <= port <= 65535` | `422` |
 | `boot` | JSON boolean | `422` |
-| `webhook.enabled` | JSON boolean | `422` |
-| `webhook.url` | string; required; credential-free valid `http(s)://host[:port]/path` when `enabled` is true; may be `""` when disabled; URL userinfo is always rejected | `422` if wrong type; `400` if enabled and invalid/empty or if userinfo is present |
-| `webhook.secret` | string, ≤ 256 chars, sentinel semantics | `422` |
-| `webhook.timeout` | integer 1–60 (seconds) | `422` |
-| `webhook.max_attempts` | integer 1–50 | `422` |
-| `webhook.backoff` | list of 1–8 positive integers, each ≤ 3600 | `422` |
-| `webhook.capacity` | integer 10–5000 | `422` |
+| `webhook_delivery.timeout` | integer 1–60 (seconds) | `422` |
+| `webhook_delivery.max_attempts` | integer 1–50 | `422` |
+| `webhook_delivery.backoff` | list of 1–8 positive integers, each ≤ 3600 | `422` |
+| `webhook_delivery.capacity` | integer 10–5000 | `422` |
+| `webhooks` | list of at most 20 entries | `422` |
+| `webhooks[].id` | `wh_` + 6–16 lowercase alphanumerics; unknown/duplicate → `422` | `422` |
+| `webhooks[].name` | string, ≤ 64 chars; optional | `422` |
+| `webhooks[].enabled` | JSON boolean | `422` |
+| `webhooks[].url` | string; required; credential-free valid `http(s)://host[:port]/path` when `enabled` is true; may be `""` when disabled; URL userinfo is always rejected | `422` if wrong type; `400` if enabled and invalid/empty or if userinfo is present |
+| `webhooks[].secret` | string, ≤ 256 chars, per-entry sentinel | `422` |
+| `webhooks[].keyword` | empty (catch-all) or 1–32 chars matching `^#?[A-Za-z0-9][A-Za-z0-9_-]*$`; unique case-insensitively; at most one empty | `422` for shape; `400` for duplicate keyword or a second catch-all |
+| `webhooks[].strip_prefix` | `none`, `keyword`, or `keyword_and_separator` | `422` |
+| `webhooks[].allowed_senders` | list of at most 100 non-empty strings, each ≤ 64 chars; duplicates normalized away | `422` |
 | unknown key, any level | rejected | `422` |
 | `revision` | integer; if present and ≠ current → conflict | `409` |
+
+The legacy body shape (`webhook` with embedded retry fields) is accepted for one
+release as a one-entry shim; it cannot be combined with `webhooks` or
+`webhook_delivery`. Deprecated; removal is targeted at 1.4.0.
 
 Order of checks: schema/range (`422`) → revision (`409`) → business rule
 (`400`) → write.
@@ -287,10 +351,13 @@ Order of checks: schema/range (`422`) → revision (`409`) → business rule
 Write procedure:
 
 1. `load_settings` from disk (fresh read).
-2. Apply the writable fields; preserve `app`, `permissions`, and unknown keys.
-3. Re-validate the merged object.
+2. Apply the writable fields; preserve `app`, `permissions`, and unknown keys
+   (including unknown keys inside each Webhook entry, matched by id).
+3. Re-validate the merged object, without re-checking the length of an
+   already-stored secret.
 4. `revision = current.revision + 1`; atomic write.
-5. Log field names only: `Settings updated: port=9292 webhook.enabled=true secret=set`.
+5. Log field names only:
+   `Settings updated: port, boot, webhook_delivery, webhooks[0].url`.
 
 `200`:
 
@@ -308,21 +375,37 @@ current state, not about this request: a previously pending port change also
 reports `true`.
 
 Changing `boot` is read at the next app launch; it does not affect the current
-service. Changing the Webhook or retry fields never requires a restart.
+service. Changing any Webhook or delivery field never requires a restart.
+Deleting a Webhook drops its pending deliveries; disabling one fails them with
+`webhook disabled`. Editing a target or secret leaves already-enqueued records
+on their captured URL and payload, reading the secret live by id.
 
 ### 6.6 `POST /api/webhook/test`
 
 Optional body:
 
 ```json
+{"id": "wh_5b581975", "secret": "..."}
+```
+
+or, to test an unsaved target:
+
+```json
 {"url": "https://proxy.example.lan/hooks/opensms", "secret": "..."}
 ```
 
-- No body → saved webhook target and secret.
+- `id` selects a saved Webhook. When more than one Webhook is configured, `id`
+  is required; with exactly one configured it is the default. Unknown id →
+  `404`.
+- `id` and `url` cannot be combined (`422`).
 - `url` present → used for this test only, must be valid and credential-free
   (`400` otherwise); it is allowed while `enabled` is false.
 - `secret` present → used for this test only; `""` means unsigned.
-- Uses the saved `timeout`.
+- Uses the saved `webhook_delivery.timeout`.
+- The test payload bypasses keyword routing and sender allowlists; it has no
+  `from`.
+- When `id` is used, the request carries `X-OpenSMS-Webhook-Id`; URL-only tests
+  do not.
 
 `200`: `{"ok": true, "http_status": 204, "error": null}`
 `502`: `{"ok": false, "http_status": 500, "error": "HTTP 500"}`
@@ -429,7 +512,7 @@ delivered. Numbers must be E.164. Default SIM only.
 
 ## 7. Persisted schemas
 
-`config.json` (v1 gains `revision` and webhook retry fields):
+`config.json` (v2 since 1.3.0; v1 had a single `webhook` object):
 
 ```json
 {
@@ -438,21 +521,41 @@ delivered. Numbers must be E.164. Default SIM only.
   "boot": false,
   "permissions": false,
   "revision": 7,
-  "webhook": {
-    "enabled": false,
-    "url": "",
-    "secret": "",
+  "webhook_delivery": {
     "timeout": 10,
     "max_attempts": 3,
     "backoff": [5, 30],
     "capacity": 100
-  }
+  },
+  "webhooks": [
+    {
+      "id": "wh_5b581975",
+      "name": "Proxy",
+      "enabled": false,
+      "url": "https://proxy.example.lan/hooks/opensms",
+      "secret": "plaintext-secret",
+      "keyword": "#proxy",
+      "strip_prefix": "keyword_and_separator",
+      "allowed_senders": ["+14155552671"]
+    }
+  ]
 }
 ```
 
 - Missing `revision` → `0` on load; first save writes `1`.
-- Missing retry fields → current constants. Unknown fields are preserved.
-- The secret stays plaintext at rest, as today. Masking is API-level only.
+- Missing delivery fields → current constants. Unknown top-level, delivery, and
+  per-Webhook fields are preserved; unknown fields are matched to a Webhook by
+  id.
+- A legacy `webhook` object is migrated on load to a one-element array with id
+  `wh_legacy`, and supplies `webhook_delivery` when that object is absent. The
+  next write persists the new shape.
+- If both `webhooks` and `webhook` exist, `webhooks` wins; the legacy object is
+  ignored (and a warning is logged by the runtime loader).
+- Secrets stay plaintext at rest, as before. Masking is API-level only.
+- The legacy `webhook_status.json` single object maps to the migrated
+  Webhook; the new format is `{"webhooks": {"<id>": {...}}}`.
+- Legacy Outbox records without `webhook_id` are attached to `wh_legacy` and
+  delivered to their captured URL with that Webhook's live secret.
 
 `keys.json` v2:
 
@@ -506,14 +609,17 @@ UI merge-on-save:
 
 1. On Settings entry: `reload_settings()` re-reads `config.json`, updates
    `config_template`, `req_template["port"]`, the port field, the boot switch,
-   the webhook fields, and the last-delivery label. (Replaces
-   `reload_webhook_config`.)
-2. On save: build a patch from the form (`port` if non-empty, `boot`, webhook
-   `enabled`/`url`/`secret`), call
-   `settingsSvc.save_settings(config_path, patch)`.
-3. Invalid port (< 1025 or > 65535) or enabled-without-valid-URL rejects the
-   **whole** save with a toast. No partial write.
+   the Webhook card list, and each card's last-delivery label.
+2. On save: build the full `webhooks` array from the cards (ids for existing
+   entries, no id for new ones; secrets only when the operator typed or cleared
+   one), plus changed `port`/`boot`, then call
+   `settingsSvc.save_local_settings(config_path, form)`.
+3. Invalid port (< 1025 or > 65535), a bad keyword, or an enabled Webhook
+   without a valid URL rejects the **whole** save with a toast; the offending
+   card is expanded. No partial write.
 4. Adopt the returned object into `config_template` and refresh the views.
+5. Adding or deleting a card is local until Save. Delete asks for confirmation
+   and explains that pending deliveries for that Webhook will be dropped.
 
 `write_request()` becomes atomic and writes `port` from the last loaded
 settings.
@@ -521,6 +627,11 @@ settings.
 ---
 
 ## 9. File-by-file change plan
+
+The table below describes the 1.2.0 remote API delivery. The 1.3.0 multi-Webhook
+change touches `settingsSvc`, `webhookSvc`, `postApi`, `appSvc`, `main.py`,
+`screens/settings.py`, the tests, and the docs; its contract is in §4.1 and
+§6.3–§7.
 
 | File | Change |
 |---|---|
@@ -593,6 +704,27 @@ Required cases:
     from `config.json` when constructor args are absent; constructor args still
     override (existing tests must pass unchanged).
 
+1.3.0 multi-Webhook cases:
+
+13. Routing: one enabled Webhook ignores keyword/stripping; two or more match
+    case-insensitively only at the start, require a separator, strip according
+    to the mode, use the single catch-all for unmatched SMS, and drop when
+    nothing matches.
+14. Sender allowlists: empty allows all; numeric values normalize formatting;
+    a blocked sender is dropped without fallback.
+15. Per-target lanes: a Webhook in backoff does not delay another Webhook's
+    delivery; capacity remains global drop-oldest.
+16. Migration: legacy `config.json` → `webhooks` with `wh_legacy`, legacy
+    Outbox records attached to it, legacy status file displayed for it, and no
+    Revision bump on load.
+17. API schema: full-array PUT, id creation/reuse, unknown/duplicate id `422`,
+    per-entry secret sentinel, one-release legacy `webhook` shim, and
+    `POST /api/webhook/test` id selection/404/id+url `422`.
+18. Status: per-Webhook `last_delivery`/`pending`, `webhook_url_invalid` with
+    `webhook_id`, `webhook_unrouted`, and `webhook_disabled`.
+19. UI merge: adding, editing, and deleting cards through
+    `save_local_settings`, preserving secrets and unknown per-entry fields.
+
 Run:
 
 ```bash
@@ -626,11 +758,11 @@ Core total ≈ 600–900 source lines, 3–4 focused days.
 ## 12. Acceptance criteria
 
 1. With only `Authorization: Bearer osms_…`, the proxy can read and write every
-   writable setting, test the webhook, restart the server, and manage keys.
-2. `GET /api/settings` never reveals the secret; `GET /api/keys` never reveals
+   writable setting, test any Webhook, restart the server, and manage keys.
+2. `GET /api/settings` never reveals a secret; `GET /api/keys` never reveals
    hashes; raw keys appear only in the creation response.
-3. Webhook target/secret/enable and retry changes take effect on the next inbound
-   SMS without a restart.
+3. Webhook target/secret/enable, routing rules, and retry changes take effect on
+   the next inbound SMS without a restart.
 4. A port change followed by `POST /api/server/restart` leaves the API listening
    on the new port; `request.json` ends at `"start"`; no restart loop; a bind
    failure is visible as `bound_port: null` and a log entry.
@@ -641,6 +773,11 @@ Core total ≈ 600–900 source lines, 3–4 focused days.
 8. `POST /sms/` and the phone UI behave as before for valid inputs.
 9. `GET /api/status` warns when forwarding is disabled, naming the data loss.
 10. README documents the API, scopes, curl examples, and LAN/VPN-only guidance.
+11. One enabled Webhook behaves exactly like 1.2.0: keyword and stripping are
+    ignored. Two or more route to exactly one target, with optional catch-all.
+12. A legacy 1.2.0 `config.json`, Outbox, and status file upgrade without losing
+    pending deliveries or the last-delivery display.
+13. No target's retry backoff delays another target's deliveries.
 
 ---
 
@@ -655,10 +792,11 @@ Core total ≈ 600–900 source lines, 3–4 focused days.
    ~0.3 s.
 4. **UI clobbering** remains possible in the tiny window between the UI's fresh
    read and its replace. Accepted; documented.
-5. **Ack-on-disabled discards SMS.** A remote client that disables the webhook
-   destroys every SMS received while it is off. The status warning must say so.
-6. **Outbox full drops the oldest** record. Capacity is now configurable, but
-   the drop policy is unchanged.
+5. **Ack-on-disabled discards SMS.** A remote client that disables every
+   Webhook destroys every SMS received while they are off. The status warning
+   must say so.
+6. **Outbox full drops the oldest** record across all lanes. Capacity is
+   configurable, but the drop policy is unchanged.
 7. **`resp.json` is not a heartbeat.** Do not present it as liveness; the
    response itself proves the API is up.
 8. **Pydantic request models are an HTTP edge, not a second domain layer.**
@@ -670,6 +808,18 @@ Core total ≈ 600–900 source lines, 3–4 focused days.
     prevents that. Rotation from the phone only touches the `opensms` key.
 11. **No TLS/CORS.** LAN or VPN only. `/docs` is public but requires a key to
     execute.
+12. **Misconfigured routing can silently discard SMS.** Two or more enabled
+    Webhooks without a catch-all drop unmatched messages; `/api/status` exposes
+    `webhook_unrouted` so an operator can see it.
+13. **Legacy PUT shim is destructive on a multi-Webhook install.** A legacy
+    single-`webhook` body replaces the whole array (reusing the first id).
+    Documented and deprecated; removal at 1.4.0.
+14. **One Webhook in backoff no longer blocks others**, but a slow HTTP call
+    still occupies the single worker. The timeout bounds that delay; a fully
+    non-blocking worker is out of scope.
+15. **Per-entry unknown fields are preserved by id.** A client that deletes and
+    recreates the same semantic target gets a new id and loses those fields;
+    this is intentional full-replacement semantics.
 
 ---
 

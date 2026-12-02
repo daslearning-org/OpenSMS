@@ -2,6 +2,14 @@
 
 ## Changes
 
+### 1.3.0
+- Add multiple Webhooks with prefix-keyword routing: each Inbound SMS is delivered to exactly one enabled Webhook, with an optional catch-all for unmatched messages.
+- Add per-Webhook prefix stripping (`none`, keyword only, keyword and separator), sender allowlists, names, and independent signing secrets.
+- Keep one enabled Webhook behaving exactly like 1.2.0 (no keyword required); migrate the legacy single `webhook` config, Outbox records, and status file without losing pending deliveries.
+- Partition the Outbox into per-Webhook FIFO lanes so a target in backoff cannot delay another target; capacity remains a global drop-oldest limit.
+- Extend the remote API: `webhooks` array plus shared `webhook_delivery` policy, server-assigned ids, per-entry secret sentinel, per-Webhook status, id-based test delivery, and a deprecated one-release legacy `webhook` PUT shim.
+- Replace the single Webhook Settings block with collapsible Webhook cards (add, delete, test, last delivery), and save the whole list explicitly.
+
 ### 1.2.0
 - Add a bearer-authenticated remote Settings and control API: `GET /api/health`, `GET /api/status`, `GET/PUT /api/settings`, `POST /api/webhook/test`, and `POST /api/server/restart`, with Revision-based optimistic concurrency and human-readable validation errors.
 - Add named API keys with `sms:write` and `settings:write` Scopes, immediate revocation, and phone-key rotation that leaves proxy keys intact.
