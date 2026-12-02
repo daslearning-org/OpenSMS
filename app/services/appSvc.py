@@ -106,6 +106,7 @@ set_runtime_providers({
     "running": lambda: app_api_server.bound_port is not None,
     "bound_port": lambda: app_api_server.bound_port,
     "outbox_pending": lambda: webhook_dispatcher.pending_count(),
+    "outbox_pending_by_id": lambda: webhook_dispatcher.pending_by_id(),
 })
 
 ## functions
@@ -266,11 +267,15 @@ def process_inbound_inbox():
             print(f"Could not enqueue inbound SMS from {payload['from']}: {e}")
             continue
         if queued:
-            print(f"Inbound SMS queued for webhook from: {payload['from']}")
+            print(
+                f"Inbound SMS queued for {len(queued)} webhook(s) from: "
+                f"{payload['from']}"
+            )
         else:
             print(
-                "Inbound SMS not forwarded (webhook disabled or target "
-                f"invalid) from: {payload['from']}"
+                "Inbound SMS not forwarded (no enabled webhook, no route, "
+                "sender not allowed, or target invalid) from: "
+                f"{payload['from']}"
             )
         # Only acknowledge once the Outbox has persisted the delivery.
         ack_inbox_message(item["path"])

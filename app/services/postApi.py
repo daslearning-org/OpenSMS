@@ -1,4 +1,5 @@
 import asyncio
+import re
 import time
 from threading import Thread, Lock, Timer
 from os.path import join
@@ -198,7 +199,45 @@ BackoffWait = Annotated[
 ]
 
 
+class WebhookDeliveryRequest(BaseModel):
+    timeout: StrictInt = Field(
+        ge=settingsSvc.TIMEOUT_MIN,
+        le=settingsSvc.TIMEOUT_MAX,
+    )
+    max_attempts: StrictInt = Field(
+        ge=settingsSvc.MAX_ATTEMPTS_MIN,
+        le=settingsSvc.MAX_ATTEMPTS_MAX,
+    )
+    backoff: list[BackoffWait] = Field(
+        min_length=settingsSvc.BACKOFF_MIN_COUNT,
+        max_length=settingsSvc.BACKOFF_MAX_COUNT,
+    )
+    capacity: StrictInt = Field(
+        ge=settingsSvc.CAPACITY_MIN,
+        le=settingsSvc.CAPACITY_MAX,
+    )
+
+    class Config:
+        extra = "forbid"
+
+
+class WebhookEntryRequest(BaseModel):
+    id: StrictStr = None
+    name: StrictStr = None
+    enabled: StrictBool
+    url: StrictStr
+    secret: StrictStr = None
+    keyword: StrictStr
+    strip_prefix: StrictStr
+    allowed_senders: list[StrictStr]
+
+    class Config:
+        extra = "forbid"
+
+
 class WebhookSettingsRequest(BaseModel):
+    """The deprecated 1.2.0 single-Webhook body."""
+
     enabled: StrictBool
     url: StrictStr
     timeout: StrictInt = Field(
@@ -212,8 +251,6 @@ class WebhookSettingsRequest(BaseModel):
     backoff: list[BackoffWait] = Field(
         min_length=settingsSvc.BACKOFF_MIN_COUNT,
         max_length=settingsSvc.BACKOFF_MAX_COUNT,
-        min_items=settingsSvc.BACKOFF_MIN_COUNT,
-        max_items=settingsSvc.BACKOFF_MAX_COUNT,
     )
     capacity: StrictInt = Field(
         ge=settingsSvc.CAPACITY_MIN,
@@ -224,29 +261,29 @@ class WebhookSettingsRequest(BaseModel):
         max_length=settingsSvc.SECRET_MAX_LENGTH,
     )
 
+    def __init__(self, **data):
+        if (
+            "secret" in data
+            and data["secret"] is None
+        ):
+            raise ValueError("webhook.secret must be a string")
+        super().__init__(**data)
+
     class Config:
         extra = "forbid"
 
 
 class SettingsRequest(BaseModel):
     revision: StrictInt = None
-    port: StrictInt = Field(
-        ge=settingsSvc.PORT_MIN,
-        le=settingsSvc.PORT_MAX,
-    )
+    port: StrictInt
     boot: StrictBool
-    webhook: WebhookSettingsRequest
+    webhook_delivery: WebhookDeliveryRequest = None
+    webhooks: list[WebhookEntryRequest] = None
+    webhook: WebhookSettingsRequest = None
 
     def __init__(self, **data):
         if "revision" in data and data["revision"] is None:
             raise ValueError("revision must be an integer")
-        webhook = data.get("webhook")
-        if (
-            isinstance(webhook, dict)
-            and "secret" in webhook
-            and webhook["secret"] is None
-        ):
-            raise ValueError("webhook.secret must be a string")
         super().__init__(**data)
 
     class Config:
@@ -277,6 +314,16 @@ def _model_dump(model):
     return model.dict(exclude_unset=True)
 
 
+def _display_path(parts) -> str:
+    display = ""
+    for part in parts:
+        if part.isdigit():
+            display += f"[{part}]"
+        else:
+            display += ("." if display else "") + part
+    return display
+
+
 def _request_validation_detail(exc: RequestValidationError) -> str:
     errors = exc.errors()
     if not errors:
@@ -290,7 +337,7 @@ def _request_validation_detail(exc: RequestValidationError) -> str:
         for part in loc
         if str(part) not in ("body", "__root__")
     ]
-    field = ".".join(field_parts)
+    field = _display_path(field_parts)
     message = str(error.get("msg", ""))
 
     if error_type in {"json_invalid", "value_error.jsondecode"}:
@@ -304,28 +351,36 @@ def _request_validation_detail(exc: RequestValidationError) -> str:
         return "revision must be an integer"
 
     if error_type in {"extra_forbidden", "value_error.extra"}:
-        extra_errors = [
-            item
-            for item in errors
-            if str(item.get("type", "")) in {
+        grouped = {}
+        for item in errors:
+            if str(item.get("type", "")) not in {
                 "extra_forbidden",
                 "value_error.extra",
-            }
-        ]
-        names = sorted({
-            str(item["loc"][-1])
-            for item in extra_errors
-            if item.get("loc")
-        })
-        prefix = "webhook" if "webhook" in field_parts else "request"
-        return f"Unknown field(s) in {prefix}: {', '.join(names)}"
+            }:
+                continue
+            parts = [
+                str(part)
+                for part in item.get("loc", ())
+                if str(part) not in ("body", "__root__")
+            ]
+            if not parts:
+                continue
+            parent = _display_path(parts[:-1]) or "request"
+            grouped.setdefault(parent, set()).add(parts[-1])
+        if grouped:
+            parent, names = next(iter(grouped.items()))
+            return (
+                f"Unknown field(s) in {parent}: "
+                + ", ".join(sorted(names))
+            )
+        return "Unknown field(s) in request"
 
     if error_type in {"missing", "value_error.missing"}:
         if not field_parts:
             return "Request body must be valid JSON"
-        if "webhook" in field_parts:
+        if field_parts[0] == "webhook":
             return f"Missing required webhook field: {field_parts[-1]}"
-        return f"Missing required field: {field_parts[-1]}"
+        return f"Missing required field: {field}"
 
     if not field_parts and error_type in {
         "model_attributes_type",
@@ -346,50 +401,123 @@ def _request_validation_detail(exc: RequestValidationError) -> str:
         )
     if field == "boot":
         return "boot must be a boolean"
+    if field == "webhook_delivery":
+        return "webhook_delivery must be an object"
+    if field == "webhooks":
+        return "webhooks must be a list"
     if field == "webhook":
         return "webhook must be an object"
-    if field == "webhook.enabled":
-        return "webhook.enabled must be a boolean"
-    if field == "webhook.url":
-        return "webhook.url must be a string"
-    if field == "webhook.timeout":
-        return (
-            f"webhook.timeout must be an integer between "
-            f"{settingsSvc.TIMEOUT_MIN} and {settingsSvc.TIMEOUT_MAX}"
-        )
-    if field == "webhook.max_attempts":
-        return (
-            f"webhook.max_attempts must be an integer between "
-            f"{settingsSvc.MAX_ATTEMPTS_MIN} and "
-            f"{settingsSvc.MAX_ATTEMPTS_MAX}"
-        )
-    if field == "webhook.backoff":
-        return (
-            f"webhook.backoff must be a list of "
-            f"{settingsSvc.BACKOFF_MIN_COUNT}-"
-            f"{settingsSvc.BACKOFF_MAX_COUNT} integers"
-        )
-    if field.startswith("webhook.backoff."):
-        index = field.rsplit(".", 1)[-1]
-        return (
-            f"webhook.backoff[{index}] must be an integer between 1 and "
-            f"{settingsSvc.BACKOFF_MAX_SECONDS}"
-        )
-    if field == "webhook.capacity":
-        return (
-            f"webhook.capacity must be an integer between "
-            f"{settingsSvc.CAPACITY_MIN} and {settingsSvc.CAPACITY_MAX}"
-        )
-    if field == "webhook.secret":
-        if error_type in {
-            "string_too_long",
-            "value_error.any_str.max_length",
-        }:
+
+    if field.startswith("webhook_delivery."):
+        name = field.split(".", 1)[1]
+        if name == "timeout":
             return (
-                f"webhook.secret must be at most "
-                f"{settingsSvc.SECRET_MAX_LENGTH} characters"
+                "webhook_delivery.timeout must be an integer between "
+                f"{settingsSvc.TIMEOUT_MIN} and {settingsSvc.TIMEOUT_MAX}"
             )
-        return "webhook.secret must be a string"
+        if name == "max_attempts":
+            return (
+                "webhook_delivery.max_attempts must be an integer between "
+                f"{settingsSvc.MAX_ATTEMPTS_MIN} and "
+                f"{settingsSvc.MAX_ATTEMPTS_MAX}"
+            )
+        if name == "backoff":
+            return (
+                "webhook_delivery.backoff must be a list of "
+                f"{settingsSvc.BACKOFF_MIN_COUNT}-"
+                f"{settingsSvc.BACKOFF_MAX_COUNT} integers"
+            )
+        if name.startswith("backoff["):
+            return (
+                f"webhook_delivery.{name} must be an integer between 1 and "
+                f"{settingsSvc.BACKOFF_MAX_SECONDS}"
+            )
+        if name == "capacity":
+            return (
+                "webhook_delivery.capacity must be an integer between "
+                f"{settingsSvc.CAPACITY_MIN} and {settingsSvc.CAPACITY_MAX}"
+            )
+
+    webhook_match = re.match(
+        r"^webhooks\[(\d+)\](?:\.(.+))?$", field
+    )
+    if webhook_match:
+        index, name = webhook_match.groups()
+        prefix = f"webhooks[{index}]"
+        if not name:
+            return f"{prefix} must be an object"
+        if name == "enabled":
+            return f"{prefix}.enabled must be a boolean"
+        if name == "url":
+            return f"{prefix}.url must be a string"
+        if name == "keyword":
+            return f"{prefix}.keyword must be a string"
+        if name == "strip_prefix":
+            return f"{prefix}.strip_prefix must be a string"
+        if name == "allowed_senders":
+            return f"{prefix}.allowed_senders must be a list"
+        if name.startswith("allowed_senders["):
+            return f"{prefix}.{name} must be a string"
+        if name == "id":
+            return f"{prefix}.id must be a string"
+        if name == "name":
+            return f"{prefix}.name must be a string"
+        if name == "secret":
+            if error_type in {
+                "string_too_long",
+                "value_error.any_str.max_length",
+            }:
+                return (
+                    f"{prefix}.secret must be at most "
+                    f"{settingsSvc.SECRET_MAX_LENGTH} characters"
+                )
+            return f"{prefix}.secret must be a string"
+        return f"{prefix}.{name}: {message.removeprefix('Value error, ')}"
+
+    if field.startswith("webhook."):
+        name = field.split(".", 1)[1]
+        if name == "enabled":
+            return "webhook.enabled must be a boolean"
+        if name == "url":
+            return "webhook.url must be a string"
+        if name == "timeout":
+            return (
+                "webhook.timeout must be an integer between "
+                f"{settingsSvc.TIMEOUT_MIN} and {settingsSvc.TIMEOUT_MAX}"
+            )
+        if name == "max_attempts":
+            return (
+                "webhook.max_attempts must be an integer between "
+                f"{settingsSvc.MAX_ATTEMPTS_MIN} and "
+                f"{settingsSvc.MAX_ATTEMPTS_MAX}"
+            )
+        if name == "backoff":
+            return (
+                "webhook.backoff must be a list of "
+                f"{settingsSvc.BACKOFF_MIN_COUNT}-"
+                f"{settingsSvc.BACKOFF_MAX_COUNT} integers"
+            )
+        if name.startswith("backoff["):
+            return (
+                f"webhook.{name} must be an integer between 1 and "
+                f"{settingsSvc.BACKOFF_MAX_SECONDS}"
+            )
+        if name == "capacity":
+            return (
+                "webhook.capacity must be an integer between "
+                f"{settingsSvc.CAPACITY_MIN} and {settingsSvc.CAPACITY_MAX}"
+            )
+        if name == "secret":
+            if error_type in {
+                "string_too_long",
+                "value_error.any_str.max_length",
+            }:
+                return (
+                    "webhook.secret must be at most "
+                    f"{settingsSvc.SECRET_MAX_LENGTH} characters"
+                )
+            return "webhook.secret must be a string"
+
     if field == "name":
         return "name must be a string"
     if field == "scopes":
@@ -635,9 +763,9 @@ def _network_status(warnings: list) -> dict:
     return {"wifi": entries("wifi"), "ethernet": entries("ethernet")}
 
 
-def _last_delivery(config_dir: str) -> dict | None:
+def _last_delivery(config_dir: str, webhook_id: str) -> dict | None:
     status = webhookSvc.read_webhook_status(
-        join(config_dir, "webhook_status.json")
+        join(config_dir, "webhook_status.json"), webhook_id
     )
     if not status:
         return None
@@ -655,31 +783,63 @@ def _last_delivery(config_dir: str) -> dict | None:
     }
 
 
-def _webhook_status(
+def _webhooks_status(
     settings: dict | None, config_dir: str, warnings: list
 ) -> dict:
     pending = _status_runtime("outbox_pending")
-    stored_webhook = settings.get("webhook") if settings is not None else None
-    effective_webhook = webhookSvc.normalize_webhook_config(
-        stored_webhook if isinstance(stored_webhook, dict) else None
-    )
-    if settings is None or not isinstance(stored_webhook, dict):
-        enabled = url = secret_set = capacity = None
-        url_host = None
+    pending_by_id = _status_runtime("outbox_pending_by_id", {})
+    if not isinstance(pending_by_id, dict):
+        pending_by_id = {}
+    if settings is None:
+        delivery = webhookSvc.normalize_webhook_delivery(None)
+        raw_webhooks = []
     else:
-        webhook = settingsSvc.writable_settings(settings)["webhook"]
-        stored_enabled = webhook["enabled"]
-        enabled = stored_enabled if isinstance(stored_enabled, bool) else None
-        url = webhook["url"]
-        url_host = webhookSvc.target_host(url)
-        secret_set = webhook["secret_set"]
-        capacity = webhook["capacity"]
-        if not isinstance(capacity, int) or isinstance(capacity, bool):
-            capacity = None
+        delivery = webhookSvc.normalize_webhook_delivery(
+            settings.get("webhook_delivery")
+        )
+        raw_webhooks = settings.get("webhooks")
+        if not isinstance(raw_webhooks, list):
+            raw_webhooks = []
+    capacity = delivery["capacity"]
 
-    # Warnings describe what the dispatcher will do with malformed Settings,
-    # even when the persisted value itself is unknown.
-    if not effective_webhook["enabled"]:
+    webhooks = []
+    entries = []
+    enabled_count = 0
+    has_catch_all = False
+    for index, raw_webhook in enumerate(raw_webhooks):
+        if not isinstance(raw_webhook, dict):
+            continue
+        webhook = webhookSvc.normalize_webhook_entry(raw_webhook, index)
+        entries.append(webhook)
+        if webhook["enabled"]:
+            enabled_count += 1
+            if not webhook["keyword"]:
+                has_catch_all = True
+        last_delivery = _last_delivery(config_dir, webhook["id"])
+        if last_delivery and isinstance(last_delivery.get("error"), str):
+            error = last_delivery["error"]
+            if not webhook["url"] and error not in {
+                "webhook disabled",
+                "webhook removed",
+                "retry limit reached",
+                "dispatcher stopped",
+            }:
+                last_delivery["error"] = "Webhook delivery failed."
+            else:
+                last_delivery["error"] = _scrub_webhook_target(
+                    webhook["url"], error
+                )
+        webhooks.append({
+            "id": webhook["id"],
+            "name": webhook["name"],
+            "enabled": webhook["enabled"],
+            "url_host": webhookSvc.target_host(webhook["url"]),
+            "secret_set": bool(webhook["secret"]),
+            "pending": pending_by_id.get(webhook["id"], 0),
+            "last_delivery": last_delivery,
+        })
+
+    if enabled_count == 0:
         warnings.append({
             "code": "webhook_disabled",
             "message": (
@@ -687,19 +847,31 @@ def _webhook_status(
                 "discarded."
             ),
         })
-    elif not webhookSvc.is_valid_target(effective_webhook["url"]):
-        warnings.append({
-            "code": "webhook_url_invalid",
-            "message": (
-                "Webhook forwarding is enabled with an invalid Webhook target."
-            ),
-        })
+    else:
+        for webhook in entries:
+            if webhook["enabled"] and not webhookSvc.is_valid_target(
+                webhook["url"]
+            ):
+                warnings.append({
+                    "code": "webhook_url_invalid",
+                    "webhook_id": webhook["id"],
+                    "message": (
+                        f"Webhook {webhook['name'] or webhook['id']} is "
+                        "enabled with an invalid Webhook target."
+                    ),
+                })
+        if enabled_count >= 2 and not has_catch_all:
+            warnings.append({
+                "code": "webhook_unrouted",
+                "message": (
+                    "No catch-all Webhook is configured: Inbound SMS that "
+                    "match no route keyword are discarded."
+                ),
+            })
 
     if (
         isinstance(pending, int)
         and not isinstance(pending, bool)
-        and isinstance(capacity, int)
-        and not isinstance(capacity, bool)
         and capacity > 0
         and pending >= 0.8 * capacity
     ):
@@ -711,19 +883,10 @@ def _webhook_status(
             ),
         })
 
-    last_delivery = _last_delivery(config_dir)
-    if last_delivery and isinstance(last_delivery.get("error"), str):
-        last_delivery["error"] = _scrub_webhook_target(
-            url, last_delivery["error"]
-        )
-
     return {
-        "enabled": enabled,
-        "url_host": url_host,
-        "secret_set": secret_set,
+        "webhooks": webhooks,
         "outbox_pending": pending,
         "outbox_capacity": capacity,
-        "last_delivery": last_delivery,
     }
 
 
@@ -739,7 +902,7 @@ async def api_status(
     warnings: list = []
 
     network = _network_status(warnings)
-    webhook = _webhook_status(settings, config_dir, warnings)
+    webhook_status = _webhooks_status(settings, config_dir, warnings)
 
     return {
         "version": __version__,
@@ -762,7 +925,9 @@ async def api_status(
             else None
         ),
         "network": network,
-        "webhook": webhook,
+        "webhooks": webhook_status["webhooks"],
+        "outbox_pending": webhook_status["outbox_pending"],
+        "outbox_capacity": webhook_status["outbox_capacity"],
         "warnings": warnings,
     }
 
@@ -775,9 +940,10 @@ async def api_get_settings(
 
 def _settings_body(settings: dict) -> dict:
     writable = settingsSvc.writable_settings(settings)
-    writable["webhook"]["url"] = webhookSvc.redact_target_credentials(
-        writable["webhook"]["url"]
-    )
+    for webhook in writable["webhooks"]:
+        webhook["url"] = webhookSvc.redact_target_credentials(
+            webhook["url"]
+        )
     return {
         "revision": settingsSvc.get_revision(settings),
         "settings": writable,
@@ -785,10 +951,18 @@ def _settings_body(settings: dict) -> dict:
 
 def _settings_log_message(payload: dict) -> str:
     """Field names only: values and request bodies must never reach the log."""
-    fields = ["port", "boot"]
-    webhook = payload.get("webhook")
-    if isinstance(webhook, dict):
-        fields.extend(f"webhook.{field}" for field in webhook)
+    fields = ["port", "boot", "webhook_delivery"]
+    webhooks = payload.get("webhooks")
+    if isinstance(webhooks, list):
+        for index, webhook in enumerate(webhooks):
+            if isinstance(webhook, dict):
+                fields.extend(
+                    f"webhooks[{index}].{field}" for field in webhook
+                )
+    elif isinstance(payload.get("webhook"), dict):
+        fields.extend(
+            f"webhook.{field}" for field in payload["webhook"]
+        )
     return "Settings updated: " + ", ".join(fields)
 
 def _restart_required(settings: dict) -> bool:
@@ -923,19 +1097,30 @@ async def api_delete_key(
     if not deleted:
         raise HTTPException(status_code=404, detail="API key not found")
 
-WEBHOOK_TEST_FIELDS = {"url", "secret"}
+WEBHOOK_TEST_FIELDS = {"id", "url", "secret"}
 
 
 def _webhook_test_overrides(payload: dict) -> dict:
     """Validate Webhook test overrides; an absent body means saved Settings."""
     _reject_unknown_fields(payload, WEBHOOK_TEST_FIELDS)
     overrides = {}
+    if "id" in payload:
+        if not isinstance(payload["id"], str):
+            raise HTTPException(
+                status_code=422, detail="id must be a string"
+            )
+        overrides["id"] = payload["id"]
     if "url" in payload:
         if not isinstance(payload["url"], str):
             raise HTTPException(
                 status_code=422, detail="url must be a string"
             )
         overrides["url"] = payload["url"]
+    if "id" in overrides and "url" in overrides:
+        raise HTTPException(
+            status_code=422,
+            detail="id and url cannot be combined",
+        )
     if "secret" in payload:
         secret = payload["secret"]
         if not isinstance(secret, str):
@@ -955,15 +1140,61 @@ def _webhook_test_overrides(payload: dict) -> dict:
 
 
 def _resolve_webhook_test_config(settings: dict, overrides: dict) -> tuple:
-    """Resolve the target, secret and timeout for one test delivery.
+    """Resolve the target, secret, timeout and id for one test delivery.
 
-    Overrides apply to this test only; every absent field comes from the saved
-    Settings. An empty secret means unsigned delivery, whether saved or passed.
+    An `id` selects a saved Webhook. With no id and no url, the only configured
+    Webhook is used; several configured Webhooks require an explicit id. A url
+    override tests an unsaved target. An empty secret means unsigned delivery.
     """
-    webhook = settings.get("webhook")
-    if not isinstance(webhook, dict):
-        webhook = {}
-    url = overrides.get("url", webhook.get("url", ""))
+    raw_webhooks = settings.get("webhooks")
+    if not isinstance(raw_webhooks, list):
+        raw_webhooks = []
+    entries = [
+        webhookSvc.normalize_webhook_entry(entry, index)
+        for index, entry in enumerate(raw_webhooks)
+        if isinstance(entry, dict)
+    ]
+
+    selected = None
+    if "id" in overrides:
+        selected = next(
+            (
+                entry for entry in entries
+                if entry["id"] == overrides["id"]
+            ),
+            None,
+        )
+        if selected is None:
+            raise HTTPException(
+                status_code=404, detail="Webhook not found"
+            )
+    elif "url" not in overrides:
+        if not entries:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "A valid http(s) Webhook target is required to send a test"
+                ),
+            )
+        if len(entries) > 1:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    "id is required when more than one Webhook is configured"
+                ),
+            )
+        selected = entries[0]
+
+    if selected is not None:
+        url = selected["url"]
+        secret = selected["secret"]
+    else:
+        url = ""
+        secret = entries[0]["secret"] if len(entries) == 1 else ""
+
+    if "url" in overrides:
+        url = overrides["url"]
+    secret = overrides.get("secret", secret)
     if not webhookSvc.is_valid_target(url):
         raise HTTPException(
             status_code=400,
@@ -971,12 +1202,11 @@ def _resolve_webhook_test_config(settings: dict, overrides: dict) -> tuple:
                 "A valid http(s) Webhook target is required to send a test"
             ),
         )
-    secret = webhook.get("secret")
-    if not isinstance(secret, str):
-        secret = ""
-    secret = overrides.get("secret", secret)
-    timeout = webhookSvc.normalize_webhook_config(webhook)["timeout"]
-    return url, secret, timeout
+    timeout = webhookSvc.normalize_webhook_delivery(
+        settings.get("webhook_delivery")
+    )["timeout"]
+    webhook_id = selected["id"] if selected is not None else None
+    return url, secret, timeout, webhook_id
 
 
 def _scrub_webhook_target(url: object, error: str) -> str:
@@ -1013,13 +1243,16 @@ async def api_webhook_test(
     payload = await _request_json_object(request, allow_empty=True)
     overrides = _webhook_test_overrides(payload)
     settings = settingsSvc.load_settings(_settings_path())
-    url, secret, timeout = _resolve_webhook_test_config(settings, overrides)
+    url, secret, timeout, webhook_id = _resolve_webhook_test_config(
+        settings, overrides
+    )
 
     # The delivery is blocking; keep the event loop free while it runs.
     ok, status, error = await run_in_threadpool(
         webhookSvc.send_test_webhook,
         {"url": url, "secret": secret},
         timeout=timeout,
+        webhook_id=webhook_id,
     )
     if ok:
         log_activities(f"Webhook test delivered (HTTP {status})")

@@ -127,6 +127,22 @@ class WebhookSvcTests(unittest.TestCase):
                 "webhook": webhook,
             }, cf)
 
+    def write_multi_config(self, webhooks, **delivery):
+        config = {
+            "port": 9292,
+            "boot": False,
+            "webhook_delivery": {
+                "timeout": webhookSvc.DEFAULT_TIMEOUT,
+                "max_attempts": webhookSvc.DEFAULT_MAX_ATTEMPTS,
+                "backoff": list(webhookSvc.DEFAULT_BACKOFF),
+                "capacity": webhookSvc.DEFAULT_CAPACITY,
+                **delivery,
+            },
+            "webhooks": webhooks,
+        }
+        with open(self.config_path, "w", encoding="utf-8") as cf:
+            json.dump(config, cf)
+
     def write_live_webhook(self, **overrides):
         webhook = {
             "enabled": True,
@@ -166,9 +182,18 @@ class WebhookSvcTests(unittest.TestCase):
         while time.time() < deadline:
             try:
                 with open(self.status_path, encoding="utf-8") as sf:
-                    return json.load(sf)
+                    data = json.load(sf)
+                if isinstance(data, dict) and isinstance(
+                    data.get("webhooks"), dict
+                ):
+                    statuses = list(data["webhooks"].values())
+                    if statuses:
+                        return statuses[0]
+                elif isinstance(data, dict):
+                    return data
             except Exception:
-                time.sleep(0.02)
+                pass
+            time.sleep(0.02)
         self.fail("webhook status was not written")
 
     ## Contract
@@ -188,6 +213,46 @@ class WebhookSvcTests(unittest.TestCase):
         self.assertFalse(
             webhookSvc.is_valid_target("http://proxy.example.lan:99999/hooks")
         )
+
+    def test_keyword_matching_is_case_insensitive_and_start_anchored(self):
+        self.assertIsNotNone(webhookSvc.keyword_matches("#Sales: hi", "#sales"))
+        self.assertIsNotNone(webhookSvc.keyword_matches("  #sales hi", "#sales"))
+        self.assertIsNotNone(webhookSvc.keyword_matches("#sales", "#sales"))
+        self.assertIsNone(webhookSvc.keyword_matches("#salesforce hi", "#sales"))
+        self.assertIsNone(webhookSvc.keyword_matches("hi #sales", "#sales"))
+
+    def test_strip_prefix_modes(self):
+        text = "#sales: hi"
+        self.assertEqual(
+            webhookSvc.strip_route_prefix(text, "#sales", "none"), text
+        )
+        self.assertEqual(
+            webhookSvc.strip_route_prefix(text, "#sales", "keyword"), ": hi"
+        )
+        self.assertEqual(
+            webhookSvc.strip_route_prefix(
+                text, "#sales", "keyword_and_separator"
+            ),
+            "hi",
+        )
+        self.assertEqual(
+            webhookSvc.strip_route_prefix(
+                "#sales hi", "#sales", "keyword_and_separator"
+            ),
+            "hi",
+        )
+
+    def test_sender_allowlist_normalizes_numbers_and_sender_ids(self):
+        self.assertTrue(webhookSvc.sender_allowed("x", []))
+        self.assertTrue(webhookSvc.sender_allowed(
+            "+1 (555) 123-4567", ["15551234567"]
+        ))
+        self.assertTrue(webhookSvc.sender_allowed(
+            "BANKALERT", ["bankalert"]
+        ))
+        self.assertFalse(webhookSvc.sender_allowed(
+            "+15550000000", ["15551234567"]
+        ))
 
     def test_payload_shape(self):
         payload = webhookSvc.build_inbound_payload({
@@ -245,7 +310,9 @@ class WebhookSvcTests(unittest.TestCase):
 
     def test_saved_timeout_is_passed_to_the_http_client(self):
         self.write_live_webhook(timeout=7)
-        saved = webhookSvc.get_webhook_config(self.config_path)
+        saved = webhookSvc.get_webhook_runtime_config(
+            self.config_path
+        )["webhook_delivery"]
         calls = []
 
         def record(url, body, headers, timeout):
@@ -292,7 +359,10 @@ class WebhookSvcTests(unittest.TestCase):
         self.assertEqual(body["from"], "+14155552671")
         self.assertEqual(
             request["headers"]["x-opensms-delivery"],
-            payload["delivery_id"],
+            body["delivery_id"],
+        )
+        self.assertEqual(
+            request["headers"]["x-opensms-webhook-id"], "wh_legacy"
         )
         self.assertTrue(
             request["headers"]["x-opensms-signature"].startswith("sha256=")
@@ -373,8 +443,7 @@ class WebhookSvcTests(unittest.TestCase):
         dispatcher = self.make_dispatcher(max_attempts=3)
         self.assertTrue(wait_for(lambda: dispatcher.pending_count() == 0))
         self.assertEqual(self.target.count, 1)
-        with open(self.status_path, encoding="utf-8") as sf:
-            status = json.load(sf)
+        status = self.wait_for_status()
         self.assertFalse(status["ok"])
         self.assertEqual(status["attempts"], 3)
 
@@ -444,7 +513,7 @@ class WebhookSvcTests(unittest.TestCase):
         )
         self.dispatchers.append(blocking)
         first = webhookSvc.build_inbound_payload({"from": "a", "text": "1"})
-        blocking.enqueue(first)
+        queued = blocking.enqueue(first)
         self.assertTrue(wait_for(lambda: blocking.pending_count() == 1))
         blocking.enqueue(webhookSvc.build_inbound_payload({"from": "b", "text": "2"}))
         blocking.enqueue(webhookSvc.build_inbound_payload({"from": "c", "text": "3"}))
@@ -455,7 +524,9 @@ class WebhookSvcTests(unittest.TestCase):
 
     def test_missing_retry_settings_use_constants(self):
         self.write_config(enabled=True)
-        config = webhookSvc.get_webhook_config(self.config_path)
+        config = webhookSvc.get_webhook_runtime_config(
+            self.config_path
+        )["webhook_delivery"]
         self.assertEqual(config["timeout"], webhookSvc.DEFAULT_TIMEOUT)
         self.assertEqual(
             config["max_attempts"], webhookSvc.DEFAULT_MAX_ATTEMPTS
@@ -464,9 +535,7 @@ class WebhookSvcTests(unittest.TestCase):
         self.assertEqual(config["capacity"], webhookSvc.DEFAULT_CAPACITY)
 
     def test_invalid_retry_settings_fall_back_to_constants(self):
-        config = webhookSvc.normalize_webhook_config({
-            "enabled": True,
-            "url": self.target.url,
+        config = webhookSvc.normalize_webhook_delivery({
             "timeout": 61,
             "max_attempts": "many",
             "backoff": [0, -1],
@@ -482,7 +551,7 @@ class WebhookSvcTests(unittest.TestCase):
     def test_malformed_stored_timeout_values_use_the_default(self):
         for timeout in (0, 61, "7", True, 7.0, None):
             with self.subTest(timeout=timeout):
-                config = webhookSvc.normalize_webhook_config({"timeout": timeout})
+                config = webhookSvc.normalize_webhook_delivery({"timeout": timeout})
                 self.assertEqual(
                     config["timeout"], webhookSvc.DEFAULT_TIMEOUT
                 )
@@ -491,18 +560,18 @@ class WebhookSvcTests(unittest.TestCase):
         missing_path = os.path.join(self.tmp.name, "missing-config.json")
         fallback = {"timeout": 7}
         self.assertEqual(
-            webhookSvc.get_webhook_config(
-                missing_path, fallback=fallback
-            )["timeout"],
+            webhookSvc.get_webhook_runtime_config(
+                missing_path, fallback={"webhook": fallback}
+            )["webhook_delivery"]["timeout"],
             7,
         )
 
         with open(missing_path, "w", encoding="utf-8") as cf:
             cf.write("{not json")
         self.assertEqual(
-            webhookSvc.get_webhook_config(
-                missing_path, fallback=fallback
-            )["timeout"],
+            webhookSvc.get_webhook_runtime_config(
+                missing_path, fallback={"webhook": fallback}
+            )["webhook_delivery"]["timeout"],
             webhookSvc.DEFAULT_TIMEOUT,
         )
 
@@ -531,7 +600,7 @@ class WebhookSvcTests(unittest.TestCase):
         self.assertTrue(wait_for(lambda: dispatcher.pending_count() == 0))
         status = self.wait_for_status()
         self.assertFalse(status["ok"])
-        self.assertEqual(status["error"], "webhook disabled")
+        self.assertEqual(status["error"], "webhook removed")
 
     def test_live_timeout_is_read_per_attempt(self):
         dispatcher = self.make_dispatcher(timeout=None)
@@ -563,21 +632,35 @@ class WebhookSvcTests(unittest.TestCase):
         dispatcher = self.make_dispatcher(backoff=None)
         self.write_live_webhook(max_attempts=2, backoff=[7])
         self.target.queue_statuses(500)
-        waits = []
+        started = time.time()
+        dispatcher.enqueue(webhookSvc.build_inbound_payload({
+            "from": "x", "text": "y",
+        }))
+        self.assertTrue(wait_for(lambda: self.target.count == 1, timeout=2))
 
-        def fake_wait(event, timeout=None):
-            waits.append(timeout)
-            return False
+        def first_attempt_persisted():
+            try:
+                with open(self.outbox_path, encoding="utf-8") as of:
+                    records = json.load(of)
+            except Exception:
+                return False
+            return bool(
+                records
+                and records[0].get("attempts") == 1
+                and records[0].get("next_attempt_at", 0) > 0
+            )
 
-        with mock.patch.object(threading.Event, "wait", fake_wait):
-            dispatcher.enqueue(webhookSvc.build_inbound_payload({
-                "from": "x", "text": "y",
-            }))
-            status = self.wait_for_status()
-
-        self.assertTrue(status["ok"])
-        self.assertEqual(status["attempts"], 2)
-        self.assertEqual([wait for wait in waits if wait is not None], [7])
+        self.assertTrue(wait_for(first_attempt_persisted, timeout=2))
+        with open(self.outbox_path, encoding="utf-8") as of:
+            outbox = json.load(of)
+        # The delivery is still in the Outbox, scheduled with the live 7s
+        # backoff, and the worker does not block other lanes while it waits.
+        self.assertEqual(len(outbox), 1)
+        self.assertEqual(outbox[0]["attempts"], 1)
+        self.assertGreaterEqual(
+            outbox[0]["next_attempt_at"] - started, 6.5
+        )
+        dispatcher.stop()
 
     def test_live_capacity_drops_oldest(self):
         class BlockingDispatcher(webhookSvc.WebhookDispatcher):
@@ -598,7 +681,7 @@ class WebhookSvcTests(unittest.TestCase):
         self.dispatchers.append(dispatcher)
         self.write_live_webhook(capacity=10)
         first = webhookSvc.build_inbound_payload({"from": "a", "text": "1"})
-        dispatcher.enqueue(first)
+        queued = dispatcher.enqueue(first)
         self.assertTrue(wait_for(lambda: dispatcher.pending_count() == 1))
         for index in range(2, 12):
             dispatcher.enqueue(webhookSvc.build_inbound_payload({
@@ -609,7 +692,7 @@ class WebhookSvcTests(unittest.TestCase):
             records = json.load(of)
         delivery_ids = [record["delivery_id"] for record in records]
         self.assertEqual(len(delivery_ids), 10)
-        self.assertNotIn(first["delivery_id"], delivery_ids)
+        self.assertNotIn(queued[0], delivery_ids)
         dispatcher.release.set()
 
     def test_explicit_max_attempts_wins_over_live_settings(self):
@@ -622,6 +705,247 @@ class WebhookSvcTests(unittest.TestCase):
         status = self.wait_for_status()
         self.assertEqual(status["attempts"], 1)
         self.assertEqual(self.target.count, 1)
+
+    ## Routing
+
+    def test_single_webhook_ignores_keyword_and_stripping(self):
+        self.write_multi_config([
+            {
+                "id": "wh_solo",
+                "enabled": True,
+                "url": self.target.url,
+                "secret": "",
+                "keyword": "#sales",
+                "strip_prefix": "keyword_and_separator",
+                "allowed_senders": [],
+            },
+        ])
+        dispatcher = self.make_dispatcher()
+        queued = dispatcher.enqueue(webhookSvc.build_inbound_payload({
+            "from": "x", "text": "#sales: hello",
+        }))
+        self.assertEqual(len(queued), 1)
+        request = self.target.next_request()
+        body = json.loads(request["body"])
+        self.assertEqual(body["text"], "#sales: hello")
+        self.assertEqual(
+            request["headers"]["x-opensms-webhook-id"], "wh_solo"
+        )
+
+    def test_single_webhook_honours_its_sender_allowlist(self):
+        self.write_multi_config([
+            {
+                "id": "wh_solo",
+                "enabled": True,
+                "url": self.target.url,
+                "secret": "",
+                "keyword": "#ignored",
+                "strip_prefix": "keyword_and_separator",
+                "allowed_senders": ["+15551234567"],
+            },
+        ])
+        dispatcher = self.make_dispatcher()
+
+        self.assertEqual(dispatcher.enqueue(webhookSvc.build_inbound_payload({
+            "from": "+15550000000", "text": "hello",
+        })), [])
+        self.assertEqual(self.target.count, 0)
+
+        queued = dispatcher.enqueue(webhookSvc.build_inbound_payload({
+            "from": "+1 (555) 123-4567", "text": "#ignored: hello",
+        }))
+        self.assertEqual(len(queued), 1)
+        request = self.target.next_request()
+        self.assertEqual(json.loads(request["body"])["text"], "#ignored: hello")
+
+    def test_multiple_webhooks_route_by_keyword_and_strip(self):
+        second = MockTarget()
+        self.addCleanup(second.close)
+        self.write_multi_config([
+            {
+                "id": "wh_a",
+                "enabled": True,
+                "url": self.target.url,
+                "secret": "",
+                "keyword": "#sales",
+                "strip_prefix": "keyword_and_separator",
+                "allowed_senders": [],
+            },
+            {
+                "id": "wh_b",
+                "enabled": True,
+                "url": second.url,
+                "secret": "",
+                "keyword": "#ops",
+                "strip_prefix": "keyword",
+                "allowed_senders": [],
+            },
+        ])
+        dispatcher = self.make_dispatcher()
+
+        dispatcher.enqueue(webhookSvc.build_inbound_payload({
+            "from": "x", "text": "#sales: hello",
+        }))
+        first = self.target.next_request()
+        self.assertEqual(json.loads(first["body"])["text"], "hello")
+        self.assertEqual(
+            first["headers"]["x-opensms-webhook-id"], "wh_a"
+        )
+
+        dispatcher.enqueue(webhookSvc.build_inbound_payload({
+            "from": "x", "text": "#OPS: hello",
+        }))
+        second_request = second.next_request()
+        self.assertEqual(json.loads(second_request["body"])["text"], ": hello")
+        self.assertEqual(
+            second_request["headers"]["x-opensms-webhook-id"], "wh_b"
+        )
+
+    def test_keyword_match_needs_a_separator_and_catch_all_gets_the_rest(self):
+        self.write_multi_config([
+            {
+                "id": "wh_a",
+                "enabled": True,
+                "url": self.target.url,
+                "secret": "",
+                "keyword": "#sales",
+                "strip_prefix": "keyword_and_separator",
+                "allowed_senders": [],
+            },
+            {
+                "id": "wh_catch",
+                "enabled": True,
+                "url": self.target.url,
+                "secret": "",
+                "keyword": "",
+                "strip_prefix": "none",
+                "allowed_senders": [],
+            },
+        ])
+        dispatcher = self.make_dispatcher()
+
+        dispatcher.enqueue(webhookSvc.build_inbound_payload({
+            "from": "x", "text": "#salesforce hi",
+        }))
+        request = self.target.next_request()
+        self.assertEqual(
+            json.loads(request["body"])["text"], "#salesforce hi"
+        )
+        self.assertEqual(
+            request["headers"]["x-opensms-webhook-id"], "wh_catch"
+        )
+
+    def test_unmatched_message_without_catch_all_is_dropped(self):
+        self.write_multi_config([
+            {
+                "id": "wh_a",
+                "enabled": True,
+                "url": self.target.url,
+                "secret": "",
+                "keyword": "#sales",
+                "strip_prefix": "keyword_and_separator",
+                "allowed_senders": [],
+            },
+            {
+                "id": "wh_b",
+                "enabled": True,
+                "url": self.target.url,
+                "secret": "",
+                "keyword": "#ops",
+                "strip_prefix": "keyword_and_separator",
+                "allowed_senders": [],
+            },
+        ])
+        dispatcher = self.make_dispatcher()
+        queued = dispatcher.enqueue(webhookSvc.build_inbound_payload({
+            "from": "x", "text": "hello",
+        }))
+        self.assertEqual(queued, [])
+        self.assertEqual(dispatcher.pending_count(), 0)
+        with self.assertRaises(queue.Empty):
+            self.target.next_request(timeout=0.3)
+
+    def test_sender_allowlist_blocks_without_falling_through(self):
+        self.write_multi_config([
+            {
+                "id": "wh_a",
+                "enabled": True,
+                "url": self.target.url,
+                "secret": "",
+                "keyword": "#vip",
+                "strip_prefix": "keyword_and_separator",
+                "allowed_senders": ["+1 (555) 123-4567"],
+            },
+            {
+                "id": "wh_catch",
+                "enabled": True,
+                "url": self.target.url,
+                "secret": "",
+                "keyword": "",
+                "strip_prefix": "none",
+                "allowed_senders": [],
+            },
+        ])
+        dispatcher = self.make_dispatcher()
+
+        queued = dispatcher.enqueue(webhookSvc.build_inbound_payload({
+            "from": "+15551234567", "text": "#vip: hello",
+        }))
+        self.assertEqual(len(queued), 1)
+        request = self.target.next_request()
+        self.assertEqual(json.loads(request["body"])["text"], "hello")
+
+        queued = dispatcher.enqueue(webhookSvc.build_inbound_payload({
+            "from": "+15550000000", "text": "#vip: blocked",
+        }))
+        self.assertEqual(queued, [])
+        with self.assertRaises(queue.Empty):
+            self.target.next_request(timeout=0.3)
+
+    def test_a_backing_off_webhook_does_not_block_another_lane(self):
+        second = MockTarget()
+        self.addCleanup(second.close)
+        self.target.queue_statuses(500)
+        self.write_multi_config(
+            [
+                {
+                    "id": "wh_bad",
+                    "enabled": True,
+                    "url": self.target.url,
+                    "secret": "",
+                    "keyword": "#bad",
+                    "strip_prefix": "keyword_and_separator",
+                    "allowed_senders": [],
+                },
+                {
+                    "id": "wh_good",
+                    "enabled": True,
+                    "url": second.url,
+                    "secret": "",
+                    "keyword": "#good",
+                    "strip_prefix": "keyword_and_separator",
+                    "allowed_senders": [],
+                },
+            ],
+            backoff=[30],
+        )
+        dispatcher = self.make_dispatcher(backoff=None)
+
+        bad_queued = dispatcher.enqueue(webhookSvc.build_inbound_payload({
+            "from": "x", "text": "#bad: hello",
+        }))
+        good_queued = dispatcher.enqueue(webhookSvc.build_inbound_payload({
+            "from": "x", "text": "#good: hello",
+        }))
+        self.assertEqual(len(bad_queued), 1)
+        self.assertEqual(len(good_queued), 1)
+
+        self.assertTrue(wait_for(lambda: second.count == 1, timeout=5))
+        self.assertTrue(wait_for(lambda: self.target.count == 1, timeout=5))
+        self.assertTrue(wait_for(
+            lambda: dispatcher.pending_for("wh_good") == 0, timeout=5
+        ))
+        self.assertEqual(dispatcher.pending_for("wh_bad"), 1)
 
     ## Inbox spool
 
