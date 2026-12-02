@@ -114,6 +114,8 @@ Builder.load_string('''
         MDTextField:
             id: url_inp
             mode: "outlined"
+            font_size: sp(14)
+            cursor: (0, 0)
             size_hint_x: 1
             size_hint_y: None
             height: dp(56)
@@ -376,6 +378,7 @@ class WebhookCard(MDBoxLayout):
         self.ids.allowed_inp.text = "\n".join(
             self.webhook.get("allowed_senders") or []
         )
+        self.ids.url_inp.scroll_x = 0
         self.secret_label = (
             "Signing secret (a secret is set; leave blank to keep it)"
             if self._secret_set
