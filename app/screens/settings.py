@@ -9,12 +9,11 @@ from kivymd.uix.selectioncontrol import MDSwitch
 
 from kivy.lang import Builder
 from kivy.properties import StringProperty, BooleanProperty
-from kivy.metrics import dp
+from kivy.metrics import dp, sp
 
 from services.webhookSvc import (
     DEFAULT_STRIP_MODE,
     STRIP_MODES,
-    target_host,
 )
 
 STRIP_LABELS = {
@@ -48,6 +47,7 @@ Builder.load_string('''
         MDLabel:
             text: root.title_text
             bold: True
+            font_size: sp(16)
             shorten: True
             size_hint_x: 1
 
@@ -59,18 +59,24 @@ Builder.load_string('''
 
         MDButton:
             style: "text"
+            size_hint_x: None
+            width: dp(64)
             on_release: root.toggle_expanded()
             MDButtonText:
                 text: root.expand_text
 
         MDButton:
             style: "text"
+            size_hint_x: None
+            width: dp(40)
             on_release: root.test_clicked()
             MDButtonIcon:
                 icon: "send"
 
         MDButton:
             style: "text"
+            size_hint_x: None
+            width: dp(40)
             on_release: root.delete_clicked()
             MDButtonIcon:
                 icon: "delete"
@@ -84,21 +90,40 @@ Builder.load_string('''
         disabled: not root.expanded
         spacing: dp(4)
 
+        MDLabel:
+            text: "Name (optional)"
+            font_size: sp(14)
+            size_hint_y: None
+            height: self.texture_size[1]
+            text_size: self.width, None
+
         MDTextField:
             id: name_inp
             mode: "outlined"
-            hint_text: "Name (optional)"
             size_hint_x: 1
             size_hint_y: None
             height: dp(56)
 
+        MDLabel:
+            text: "Webhook URL (http:// or https://)"
+            font_size: sp(14)
+            size_hint_y: None
+            height: self.texture_size[1]
+            text_size: self.width, None
+
         MDTextField:
             id: url_inp
             mode: "outlined"
-            hint_text: "https://example.com/hook"
             size_hint_x: 1
             size_hint_y: None
             height: dp(56)
+
+        MDLabel:
+            text: root.secret_label
+            font_size: sp(14)
+            size_hint_y: None
+            height: self.texture_size[1]
+            text_size: self.width, None
 
         MDBoxLayout:
             orientation: "horizontal"
@@ -110,7 +135,6 @@ Builder.load_string('''
                 id: secret_inp
                 mode: "outlined"
                 password: True
-                hint_text: root.secret_hint_text
                 size_hint_x: 1
                 size_hint_y: None
                 height: dp(56)
@@ -132,13 +156,26 @@ Builder.load_string('''
             disabled: not root.routing_visible
             spacing: dp(4)
 
+            MDLabel:
+                text: "Route keyword (e.g. #sales; empty = catch-all)"
+                font_size: sp(14)
+                size_hint_y: None
+                height: self.texture_size[1]
+                text_size: self.width, None
+
             MDTextField:
                 id: keyword_inp
                 mode: "outlined"
-                hint_text: "Route keyword, e.g. #sales (empty = catch-all)"
                 size_hint_x: 1
                 size_hint_y: None
                 height: dp(56)
+
+            MDLabel:
+                text: "Prefix handling"
+                font_size: sp(14)
+                size_hint_y: None
+                height: self.texture_size[1]
+                text_size: self.width, None
 
             MDButton:
                 id: strip_btn
@@ -149,21 +186,35 @@ Builder.load_string('''
                 MDButtonText:
                     text: root.strip_label
 
+        MDLabel:
+            text: "Allowed senders (empty = all; one per line or comma-separated)"
+            font_size: sp(14)
+            size_hint_y: None
+            height: self.texture_size[1]
+            text_size: self.width, None
+
         MDTextField:
             id: allowed_inp
             mode: "outlined"
-            hint_text: "Allowed senders, one per line (empty = all)"
             multiline: True
             size_hint_x: 1
             size_hint_y: None
             height: dp(96)
 
         MDLabel:
+            text: "Last delivery"
+            font_size: sp(14)
+            size_hint_y: None
+            height: self.texture_size[1]
+            text_size: self.width, None
+
+        MDLabel:
             id: status_lbl
             text: "No deliveries yet"
+            font_size: sp(14)
             size_hint_y: None
-            height: dp(32)
-            shorten: True
+            height: self.texture_size[1]
+            text_size: self.width, None
 
 <SettingsBox>:
     orientation: "vertical"
@@ -304,7 +355,7 @@ class WebhookCard(MDBoxLayout):
     title_text = StringProperty("Webhook")
     expand_text = StringProperty("Hide")
     strip_label = StringProperty(STRIP_LABELS[DEFAULT_STRIP_MODE])
-    secret_hint_text = StringProperty("Signing secret (optional)")
+    secret_label = StringProperty("Signing secret (optional)")
 
     def __init__(self, app, webhook, index=0, **kwargs):
         self.app = app
@@ -325,8 +376,8 @@ class WebhookCard(MDBoxLayout):
         self.ids.allowed_inp.text = "\n".join(
             self.webhook.get("allowed_senders") or []
         )
-        self.secret_hint_text = (
-            "Secret is set (leave blank to keep)"
+        self.secret_label = (
+            "Signing secret (a secret is set; leave blank to keep it)"
             if self._secret_set
             else "Signing secret (optional)"
         )
@@ -340,9 +391,7 @@ class WebhookCard(MDBoxLayout):
     def _update_title(self):
         name = (self.ids.name_inp.text or "").strip()
         url = (self.ids.url_inp.text or "").strip()
-        self.title_text = (
-            name or target_host(url) or f"Webhook {self.index + 1}"
-        )
+        self.title_text = name or f"Webhook {self.index + 1}"
 
     def _update_strip_label(self):
         self.strip_label = STRIP_LABELS.get(
@@ -383,7 +432,7 @@ class WebhookCard(MDBoxLayout):
     def clear_secret(self):
         self.ids.secret_inp.text = ""
         self._secret_cleared = True
-        self.secret_hint_text = "Secret will be removed on Save"
+        self.secret_label = "Signing secret (will be removed on Save)"
 
     def read(self) -> dict:
         entry = {
