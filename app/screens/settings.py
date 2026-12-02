@@ -5,7 +5,7 @@ from kivymd.uix.textfield import MDTextField
 from kivymd.uix.list import MDListItem
 from kivymd.uix.label import MDLabel
 from kivymd.uix.menu import MDDropdownMenu
-from kivymd.uix.switch import MDSwitch
+from kivymd.uix.selectioncontrol import MDSwitch
 
 from kivy.lang import Builder
 from kivy.properties import StringProperty, BooleanProperty

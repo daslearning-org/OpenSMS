@@ -735,6 +735,14 @@ class OpenSmsApp(MDApp):
         )
         self.refresh_settings_view()
 
+    def reload_settings_config(self):
+        """Re-read persisted Settings (e.g. after an external change)."""
+        if not self.app_config or not os.path.exists(self.app_config):
+            return
+        self.apply_persisted_settings(
+            settingsSvc.load_settings(self.app_config)
+        )
+
     def refresh_webhook_view(self):
         settings = self.root.ids.settings_scr.ids
         expanded = {
