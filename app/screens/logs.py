@@ -2,21 +2,43 @@ from threading import Thread
 
 from kivymd.uix.boxlayout import MDBoxLayout
 from kivymd.uix.menu import MDDropdownMenu
-from kivymd.uix.button import MDButton, MDButtonIcon, MDButtonText
 
 from kivy.lang import Builder
-from kivy.uix.widget import Widget
 from kivy.clock import Clock
 from kivy.core.clipboard import Clipboard
-from kivy.properties import StringProperty, NumericProperty, ObjectProperty, ColorProperty
+from kivy.properties import StringProperty
 from kivy.metrics import dp, sp
 from kivy.utils import platform
+from kivy.uix.boxlayout import BoxLayout
+from kivy.uix.label import Label
+from kivy.uix.recycleview import RecycleView
+from kivy.uix.recycleboxlayout import RecycleBoxLayout
 
 # local imports
 from services.logSvc import LogService
 from services.config import app_name
 
 Builder.load_string('''
+
+<LogRow>:
+    orientation: "horizontal"
+    size_hint_y: None
+    height: dp(32)
+    canvas.before:
+        Color:
+            rgba: 1, 1, 1, 1
+        Rectangle:
+            pos: self.pos
+            size: self.size
+
+    Label:
+        text: root.text
+        color: 0, 0, 0, 1
+        font_size: sp(12)
+        text_size: self.width, None
+        halign: "left"
+        valign: "middle"
+        shorten: True
 
 <LogBox>:
     orientation: "vertical"
@@ -28,16 +50,22 @@ Builder.load_string('''
             pos: self.pos
             size: self.size
 
-    MDTextField:
-        id: log_container
-        mode: "outlined"
-        multiline: True
-        readonly: True
-        font_size: sp(12)
-        text: "No logs yet!"
-        size_hint: 1, 1
+    RecycleView:
+        id: log_rv
+        viewclass: "LogRow"
+
+        RecycleBoxLayout:
+            orientation: "vertical"
+            default_size: None, dp(32)
+            default_size_hint: 1, None
+            size_hint_y: None
+            height: self.minimum_height
 
 ''')
+
+class LogRow(BoxLayout):
+    text = StringProperty("")
+
 
 class LogBox(MDBoxLayout):
 
@@ -60,6 +88,7 @@ class LogBox(MDBoxLayout):
         }
         self.logger = LogService(self.app_name, platform)
         self._refresh_event = None
+        self._last_lines = None
 
     def log_show(self, instance=None, top_back_btn=None):
         self._refresh_text()
@@ -93,13 +122,18 @@ class LogBox(MDBoxLayout):
         self._refresh_text()
 
     def _refresh_text(self):
-        text_log = ""
-        logs = self.logger.get_api_logs()[-200:]
-        for line in reversed(logs):
-            clean_line = line.strip()
-            if clean_line:
-                text_log = text_log + f"{clean_line}\n"
-        self.ids.log_container.text = text_log
+        logs = [
+            line.strip()
+            for line in self.logger.get_api_logs()[-500:]
+            if line.strip()
+        ]
+        if logs == self._last_lines:
+            return
+        self._last_lines = logs
+        rows = list(reversed(logs))
+        if not rows:
+            rows = ["No logs yet!"]
+        self.ids.log_rv.data = [{"text": line} for line in rows]
 
     def show_top_menu(self, instance=None):
         self.top_menu.open()
@@ -117,11 +151,11 @@ class LogBox(MDBoxLayout):
                 self.log_show()
 
     def copy_logs(self):
-        container = self.ids.log_container
-        Clipboard.copy(container.text)
+        Clipboard.copy("\n".join(self.logger.get_api_logs()))
 
     def clear_logs(self, instance=None):
-        self.ids.log_container.text = ""
+        self.ids.log_rv.data = []
+        self._last_lines = None
         Thread(target=self.logger.clear_logs, daemon=True).start()
         Clock.schedule_once(lambda dt: self._refresh_text(), 0.3)
 
