@@ -288,6 +288,7 @@ def app_service_thread():
     #global vars
     global api_started, sms_last_attempt
 
+    log_activities("OpenSMS service started")
     register_sms_receiver()
     write_resp() # blank the old file
 
@@ -332,6 +333,7 @@ def app_service_thread():
             api_server_control("stop")
         unregister_sms_receiver()
         webhook_dispatcher.stop()
+        log_activities("OpenSMS service stopped")
         print("OpenSMS service stopped")
 
 

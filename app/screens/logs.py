@@ -6,6 +6,7 @@ from kivymd.uix.button import MDButton, MDButtonIcon, MDButtonText
 
 from kivy.lang import Builder
 from kivy.uix.widget import Widget
+from kivy.clock import Clock
 from kivy.core.clipboard import Clipboard
 from kivy.properties import StringProperty, NumericProperty, ObjectProperty, ColorProperty
 from kivy.metrics import dp, sp
@@ -58,16 +59,14 @@ class LogBox(MDBoxLayout):
             }
         }
         self.logger = LogService(self.app_name, platform)
+        self._refresh_event = None
 
     def log_show(self, instance=None, top_back_btn=None):
-        text_log = ""
-        container = self.ids.log_container
-        logs = self.logger.get_api_logs()
-        for line in reversed(logs):
-            clean_line = line.strip()
-            if clean_line:
-                text_log = text_log + f"{clean_line}\n"
-        container.text = text_log
+        self._refresh_text()
+        if self._refresh_event is None:
+            self._refresh_event = Clock.schedule_interval(
+                self._auto_refresh, 2
+            )
 
         if instance:
             if top_back_btn:
@@ -90,6 +89,18 @@ class LogBox(MDBoxLayout):
             )
             instance.on_release = self.show_top_menu
 
+    def _auto_refresh(self, dt):
+        self._refresh_text()
+
+    def _refresh_text(self):
+        text_log = ""
+        logs = self.logger.get_api_logs()
+        for line in reversed(logs):
+            clean_line = line.strip()
+            if clean_line:
+                text_log = text_log + f"{clean_line}\n"
+        self.ids.log_container.text = text_log
+
     def show_top_menu(self, instance=None):
         self.top_menu.open()
 
@@ -110,11 +121,14 @@ class LogBox(MDBoxLayout):
         Clipboard.copy(container.text)
 
     def clear_logs(self, instance=None):
-        container = self.ids.log_container
-        container.text = ""
-        Thread(target=self.logger.clear_logs(), daemon=True).start()
+        self.ids.log_container.text = ""
+        Thread(target=self.logger.clear_logs, daemon=True).start()
+        Clock.schedule_once(lambda dt: self._refresh_text(), 0.3)
 
     def on_log_scr_exit(self, instance=None):
+        if self._refresh_event is not None:
+            self._refresh_event.cancel()
+            self._refresh_event = None
         if instance:
             # hamburger menu
             instance.opacity = 0
