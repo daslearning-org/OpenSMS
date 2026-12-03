@@ -20,22 +20,22 @@ Builder.load_string('''
 
 <LogBox>:
     orientation: "vertical"
+    size_hint: 1, 1
+    canvas.before:
+        Color:
+            rgba: 1, 1, 1, 1
+        Rectangle:
+            pos: self.pos
+            size: self.size
 
-    MDScrollView:
-        do_scroll_x: False
-
-        MDBoxLayout:
-            id: log_box
-            orientation: "vertical"
-            adaptive_height: True
-
-            MDLabel:
-                id: log_container
-                adaptive_height: True
-                valign: "top"
-                text: "No logs yet!"
-                font_style: "Label"
-                role: "small"
+    MDTextField:
+        id: log_container
+        mode: "outlined"
+        multiline: True
+        readonly: True
+        font_size: sp(12)
+        text: "No logs yet!"
+        size_hint: 1, 1
 
 ''')
 
@@ -94,7 +94,7 @@ class LogBox(MDBoxLayout):
 
     def _refresh_text(self):
         text_log = ""
-        logs = self.logger.get_api_logs()
+        logs = self.logger.get_api_logs()[-200:]
         for line in reversed(logs):
             clean_line = line.strip()
             if clean_line:
