@@ -70,6 +70,7 @@ MDScreen:
 
                     MDScreen:
                         name: "Logs"
+                        md_bg_color: self.theme_cls.backgroundColor
                         on_enter: log_scr.log_show(right_dot_menu, top_back_btn)
                         on_leave: log_scr.on_log_scr_exit(right_dot_menu)
                         LogBox:

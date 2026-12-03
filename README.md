@@ -16,7 +16,7 @@ An open-source cross-platform solution to host a `SMS` API server locally.
 
 ### 🤔 Why would you choose our app? (Features)
 👉 Turns your `Android` phone into a SMS API server. <br>
-👉 Forward received SMS to your own HTTP endpoint (webhook). <br>
+👉 Forward received SMS to one or more of your own HTTP endpoints (webhooks), with prefix-keyword routing. <br>
 👉 Also available on `Desktop` platforms via [EC200U](https://www.quectel.com/product/lte-ec200u-series/) or similar USB development boards. <br>
 👉 Open-source, No advertisements and privacy focused.
 
@@ -176,18 +176,33 @@ curl -sS -X PUT 'http://192.168.1.50:9292/api/settings' \
     "revision": 7,
     "port": 9292,
     "boot": true,
-    "webhook": {
-      "enabled": true,
-      "url": "https://proxy.example.lan/hooks/opensms",
+    "webhook_delivery": {
       "timeout": 10,
       "max_attempts": 3,
       "backoff": [5, 30],
       "capacity": 100
-    }
+    },
+    "webhooks": [
+      {
+        "name": "Proxy",
+        "enabled": true,
+        "url": "https://proxy.example.lan/hooks/opensms",
+        "keyword": "#proxy",
+        "strip_prefix": "keyword_and_separator",
+        "allowed_senders": ["+14155552671"]
+      }
+    ]
   }'
 ```
 
-Omit `webhook.secret` to keep the stored secret, send `""` to clear it, or send a new string to replace it. Webhook and retry changes take effect immediately. Changing `boot` is read at the next app launch; it does not start or stop the current service. A port change is two-step: the response sets `restart_required`, then call:
+The `webhooks` array is a full replacement. Entries with an `id` update that
+Webhook, entries without one are created with a server-assigned id, and omitted
+entries are deleted. Omit `webhooks[].secret` to keep the stored secret for that
+id, send `""` to clear it, or send a new string to replace it. The legacy
+single-`webhook` body still works for one release (deprecated). Webhook and
+retry changes take effect immediately. Changing `boot` is read at the next app
+launch; it does not start or stop the current service. A port change is
+two-step: the response sets `restart_required`, then call:
 
 ```bash
 curl -sS -X POST 'http://192.168.1.50:9292/api/server/restart' \
@@ -197,32 +212,46 @@ curl -sS -X POST 'http://192.168.1.50:9292/api/server/restart' \
 Restart requires the background service loop; the standalone CLI runs the
 server directly and refuses Restart with `409`.
 
-`GET /api/status` reports the bound and configured port, network addresses, Outbox depth, the last Delivery attempt, and warnings (for example when forwarding is disabled or the Outbox is near capacity). `POST /api/webhook/test` tests a Webhook target without saving it. The full contract, error codes, and persisted schema are in [docs/remote-api.md](./docs/remote-api.md).
+`GET /api/status` reports the bound and configured port, network addresses, per-Webhook last Delivery and pending count, global Outbox depth, and warnings (for example when forwarding is disabled, an enabled target is invalid, routing has no catch-all, or the Outbox is near capacity). `POST /api/webhook/test` tests a saved Webhook by `id`, or a target without saving it. The full contract, error codes, and persisted schema are in [docs/remote-api.md](./docs/remote-api.md).
 
 ## 📥 Receiving SMS (Android)
 
-OpenSMS can forward every SMS received by the phone to your own HTTP endpoint as a webhook. Receiving works independently of the API server: it runs in the same background service, so the API can be stopped while webhooks keep flowing.
+OpenSMS can forward every SMS received by the phone to one or more of your own HTTP endpoints as Webhooks. Receiving works independently of the API server: it runs in the same background service, so the API can be stopped while Webhooks keep flowing.
 
 ### Configure it
 
-1. Open `Settings` and find the **Webhook (Inbound SMS)** section.
-2. Enter the **Webhook target** (`http://` or `https://`) without `username:password@` userinfo.
+1. Open `Settings` and find the **Webhooks (Inbound SMS)** section.
+2. Tap **Add Webhook** and enter the **Webhook target** (`http://` or `https://`) without `username:password@` userinfo.
 3. Optionally set a **Signing Secret** to sign every request.
 4. Enable the switch and tap **Save**.
-5. Tap **Send Test Webhook** to check the endpoint. This sends `event: "webhook.test"`.
+5. Tap the send icon on the card to test that endpoint. This sends `event: "webhook.test"`.
 
-Settings take effect immediately; no restart is needed. The last delivery result is shown under the webhook settings and in the `Logs` screen.
+With one enabled Webhook, every Inbound SMS is delivered to it exactly as in
+1.2.0. With two or more, each SMS is delivered to **exactly one** Webhook:
+
+- The SMS may start with a **Route keyword**, for example `#sales: hello`.
+  Matching is case-insensitive and requires `:` or whitespace after the keyword.
+- Otherwise the single **catch-all** Webhook (an empty keyword) receives it. If
+  no catch-all exists, the SMS is dropped and logged.
+- Each Webhook chooses whether to remove the keyword only or the keyword and
+  separator before forwarding.
+- Each Webhook can have an **Allowed senders** list. Empty means all; when set,
+  only those numbers or alphanumeric sender IDs are forwarded to that Webhook.
+
+Settings take effect immediately; no restart is needed. Each card shows its own
+last delivery result, and the `Logs` screen records every attempt.
 
 ### Request format
 
-Every Inbound SMS produces one `POST` with a JSON body:
+Every Inbound SMS produces one `POST` per delivered Webhook with a JSON body:
 
 ```http
 POST /your-hook HTTP/1.1
 Content-Type: application/json
-User-Agent: OpenSMS/1.2.0
+User-Agent: OpenSMS/1.3.0
 X-OpenSMS-Event: sms.received
 X-OpenSMS-Delivery: 6f1c2f5e-0d7a-4c55-9f0e-2b1c8b7f0a11
+X-OpenSMS-Webhook-Id: wh_5b581975
 X-OpenSMS-Signature: sha256=...
 ```
 
@@ -244,7 +273,7 @@ X-OpenSMS-Signature: sha256=...
 - A multipart SMS is delivered as **one** webhook with the parts joined in `text` and counted in `parts`.
 - `sim` is included only when the subscription can be determined.
 
-A `2xx` response means delivered. Anything else (or a timeout after 10 seconds) is retried twice (after 5s and 30s); after three failed attempts the delivery is logged as failed. Redirects are not followed and count as failures. Pending webhooks are kept on disk and survive restarts. At most 100 are queued; when full, the oldest is dropped. Delivery is at-least-once: a crash immediately after persisting a delivery can produce a duplicate, but never a silent loss.
+A `2xx` response means delivered. Anything else (or a timeout after 10 seconds) is retried twice (after 5s and 30s); after three failed attempts the delivery is logged as failed. Redirects are not followed and count as failures. Pending deliveries are kept on disk and survive restarts. Each Webhook has its own FIFO lane, so one target in backoff does not delay the others; the shared Outbox holds at most 100 deliveries by default, and when full the oldest is dropped. Delivery is at-least-once: a crash immediately after persisting a delivery can produce a duplicate, but never a silent loss.
 
 ### Verify the signature
 

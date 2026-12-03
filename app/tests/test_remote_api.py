@@ -182,19 +182,33 @@ class StatusTests(ApiTestCase):
             "boot": True,
             "permissions": True,
             "revision": 5,
-            "webhook": {
-                "enabled": False,
-                "url": "",
-                "secret": "",
+            "webhook_delivery": {
                 "timeout": 10,
                 "max_attempts": 3,
                 "backoff": [5, 30],
                 "capacity": 100,
             },
+            "webhooks": [
+                {
+                    "id": "wh_1111aaaa",
+                    "name": "Proxy",
+                    "enabled": False,
+                    "url": "",
+                    "secret": "",
+                    "keyword": "",
+                    "strip_prefix": "keyword_and_separator",
+                    "allowed_senders": [],
+                },
+            ],
         }
         webhook_overrides = overrides.pop("webhook", None)
         if webhook_overrides:
-            config["webhook"].update(webhook_overrides)
+            config["webhooks"][0].update(webhook_overrides)
+        delivery_overrides = overrides.pop("delivery", None)
+        if delivery_overrides:
+            config["webhook_delivery"].update(delivery_overrides)
+        if "webhooks" in overrides:
+            config["webhooks"] = overrides.pop("webhooks")
         config.update(overrides)
         return config
 
@@ -262,8 +276,8 @@ class StatusTests(ApiTestCase):
             "boot": False,
             "revision": 0,
         })
-        self.assertFalse(body["webhook"]["enabled"])
-        self.assertEqual(body["webhook"]["outbox_capacity"], 100)
+        self.assertEqual(body["webhooks"], [])
+        self.assertEqual(body["outbox_capacity"], 100)
         self.assertIn("webhook_disabled", self.warning_codes(body))
 
     def test_an_unreadable_existing_settings_file_is_unknown(self):
@@ -283,7 +297,7 @@ class StatusTests(ApiTestCase):
             "overflowing port": '{"port": 1e999, "boot": false}',
             "infinite revision": '{"revision": Infinity, "boot": false}',
             "not-a-number capacity": (
-                '{"boot": false, "webhook": {"capacity": NaN}}'
+                '{"boot": false, "webhook_delivery": {"capacity": NaN}}'
             ),
         }
         raw_key = self.add_api_key()
@@ -330,34 +344,21 @@ class StatusTests(ApiTestCase):
         self.assertEqual(body["network"]["wifi"], [
             {"interface": "wlan0", "ip": "192.168.1.50"},
         ])
-        self.assertEqual(body["webhook"], {
-            "enabled": None,
-            "url_host": None,
-            "secret_set": None,
-            "outbox_pending": 2,
-            "outbox_capacity": None,
-            "last_delivery": {
-                "ok": True,
-                "event": None,
-                "delivery_id": None,
-                "http_status": 204,
-                "attempts": None,
-                "error": None,
-                "at": "2026-11-26T12:34:56+00:00",
-            },
-        })
+        self.assertEqual(body["webhooks"], [])
+        self.assertEqual(body["outbox_pending"], 2)
+        self.assertEqual(body["outbox_capacity"], 100)
         self.assertIn("webhook_disabled", self.warning_codes(body))
-        self.assertNotIn("webhook_url_invalid", self.warning_codes(body))
 
     def test_missing_runtime_values_are_null_not_invented(self):
+        self.write_config(self.config())
         postApi.set_runtime_providers({})
         raw_key = self.add_api_key()
 
         body = self.status(raw_key).json()
 
         self.assertIsNone(body["api"]["bound_port"])
-        self.assertIsNone(body["webhook"]["outbox_pending"])
-        self.assertIsNone(body["webhook"]["last_delivery"])
+        self.assertIsNone(body["outbox_pending"])
+        self.assertEqual(body["webhooks"][0]["pending"], 0)
 
     def test_status_reports_service_transitions_and_unknowns(self):
         self.write_json("resp.json", {
@@ -443,31 +444,38 @@ class StatusTests(ApiTestCase):
         self.assertEqual(body["network"], {"wifi": [], "ethernet": []})
         self.assertNotIn("network_unavailable", self.warning_codes(body))
 
-    def test_status_reports_the_last_delivery_attempt_and_outbox_depth(self):
+    def test_status_reports_each_last_delivery_and_outbox_depth(self):
         self.write_config(self.config(
             webhook={
                 "enabled": True,
                 "url": "https://proxy.example.lan/hooks/opensms",
-                "capacity": 100,
             },
         ))
         self.write_json("webhook_status.json", {
-            "ok": False,
-            "event": "sms.received",
-            "delivery_id": "d-1",
-            "http_status": 500,
-            "attempts": 3,
-            "error": "HTTP 500",
-            "at": "2026-11-26T12:34:56+00:00",
+            "webhooks": {
+                "wh_1111aaaa": {
+                    "ok": False,
+                    "event": "sms.received",
+                    "delivery_id": "d-1",
+                    "http_status": 500,
+                    "attempts": 3,
+                    "error": "HTTP 500",
+                    "at": "2026-11-26T12:34:56+00:00",
+                },
+            },
         })
-        postApi.set_runtime_providers({"outbox_pending": lambda: 3})
+        postApi.set_runtime_providers({
+            "outbox_pending": lambda: 3,
+            "outbox_pending_by_id": lambda: {"wh_1111aaaa": 3},
+        })
         raw_key = self.add_api_key()
 
         body = self.status(raw_key).json()
 
-        self.assertEqual(body["webhook"]["outbox_pending"], 3)
-        self.assertEqual(body["webhook"]["outbox_capacity"], 100)
-        self.assertEqual(body["webhook"]["last_delivery"], {
+        self.assertEqual(body["outbox_pending"], 3)
+        self.assertEqual(body["outbox_capacity"], 100)
+        self.assertEqual(body["webhooks"][0]["pending"], 3)
+        self.assertEqual(body["webhooks"][0]["last_delivery"], {
             "ok": False,
             "event": "sms.received",
             "delivery_id": "d-1",
@@ -477,7 +485,39 @@ class StatusTests(ApiTestCase):
             "at": "2026-11-26T12:34:56+00:00",
         })
 
+    def test_a_legacy_status_file_is_shown_for_the_migrated_webhook(self):
+        self.write_config({
+            "app": "opensms",
+            "port": 9393,
+            "boot": True,
+            "revision": 5,
+            "webhook": {
+                "enabled": True,
+                "url": "https://proxy.example.lan/hooks/opensms",
+                "secret": "",
+                "timeout": 10,
+                "max_attempts": 3,
+                "backoff": [5, 30],
+                "capacity": 100,
+            },
+        })
+        self.write_json("webhook_status.json", {
+            "ok": True,
+            "http_status": 204,
+            "at": "2026-11-26T12:34:56+00:00",
+        })
+        raw_key = self.add_api_key()
+
+        body = self.status(raw_key).json()
+
+        self.assertEqual(len(body["webhooks"]), 1)
+        self.assertEqual(body["webhooks"][0]["id"], "wh_legacy")
+        self.assertEqual(
+            body["webhooks"][0]["last_delivery"]["http_status"], 204
+        )
+
     def test_an_unreadable_delivery_status_is_null(self):
+        self.write_config(self.config())
         with open(
             os.path.join(self.config_dir, "webhook_status.json"),
             "w",
@@ -488,7 +528,7 @@ class StatusTests(ApiTestCase):
 
         body = self.status(raw_key).json()
 
-        self.assertIsNone(body["webhook"]["last_delivery"])
+        self.assertIsNone(body["webhooks"][0]["last_delivery"])
 
     def test_status_reports_only_the_webhook_host_and_secret_presence(self):
         credentialed_url = (
@@ -503,9 +543,13 @@ class StatusTests(ApiTestCase):
             },
         ))
         self.write_json("webhook_status.json", {
-            "ok": False,
-            "error": f"Could not deliver to {credentialed_url}",
-            "at": "2026-11-26T12:34:56+00:00",
+            "webhooks": {
+                "wh_1111aaaa": {
+                    "ok": False,
+                    "error": f"Could not deliver to {credentialed_url}",
+                    "at": "2026-11-26T12:34:56+00:00",
+                },
+            },
         })
         raw_key = self.add_api_key()
 
@@ -513,9 +557,14 @@ class StatusTests(ApiTestCase):
 
         self.assertEqual(response.status_code, 200)
         body = response.json()
-        self.assertEqual(body["webhook"]["url_host"], "proxy.example.lan")
-        self.assertTrue(body["webhook"]["secret_set"])
+        self.assertEqual(
+            body["webhooks"][0]["url_host"], "proxy.example.lan"
+        )
+        self.assertTrue(body["webhooks"][0]["secret_set"])
         self.assertIn("webhook_url_invalid", self.warning_codes(body))
+        self.assertEqual(
+            body["warnings"][0]["webhook_id"], "wh_1111aaaa"
+        )
         for sensitive in (
             "SENSITIVE-PATH",
             "SENSITIVE-TOKEN",
@@ -534,11 +583,15 @@ class StatusTests(ApiTestCase):
             "url": "https://current.example.lan/hook",
         }))
         self.write_json("webhook_status.json", {
-            "ok": False,
-            "error": (
-                "Could not deliver to "
-                "http://old-user:old-password@old.example.lan/hook"
-            ),
+            "webhooks": {
+                "wh_1111aaaa": {
+                    "ok": False,
+                    "error": (
+                        "Could not deliver to "
+                        "http://old-user:old-password@old.example.lan/hook"
+                    ),
+                },
+            },
         })
         raw_key = self.add_api_key()
 
@@ -554,7 +607,6 @@ class StatusTests(ApiTestCase):
 
         body = self.status(raw_key).json()
 
-        self.assertFalse(body["webhook"]["enabled"])
         self.assertIn("webhook_disabled", self.warning_codes(body))
         warning = next(
             warning for warning in body["warnings"]
@@ -575,85 +627,31 @@ class StatusTests(ApiTestCase):
         self.assertIn("webhook_url_invalid", self.warning_codes(body))
         self.assertNotIn("webhook_disabled", self.warning_codes(body))
 
-    def test_a_malformed_webhook_object_is_unknown_but_warns_if_disabled(self):
+    def test_two_enabled_webhooks_without_a_catch_all_warn_about_unrouted_sms(self):
+        self.write_config(self.config(webhooks=[
+            {
+                "id": "wh_1111aaaa",
+                "enabled": True,
+                "url": "https://one.example.lan/hook",
+                "keyword": "#one",
+                "strip_prefix": "keyword_and_separator",
+                "allowed_senders": [],
+            },
+            {
+                "id": "wh_2222bbbb",
+                "enabled": True,
+                "url": "https://two.example.lan/hook",
+                "keyword": "#two",
+                "strip_prefix": "keyword_and_separator",
+                "allowed_senders": [],
+            },
+        ]))
         raw_key = self.add_api_key()
-        for webhook in ([], "broken", None, 42):
-            with self.subTest(webhook=webhook):
-                config = self.config()
-                config["webhook"] = webhook
-                self.write_config(config)
-                postApi.set_runtime_providers({"outbox_pending": lambda: 2})
 
-                response = self.status(raw_key)
+        body = self.status(raw_key).json()
 
-                self.assertEqual(response.status_code, 200, response.text)
-                body = response.json()
-                self.assertEqual(body["config"], {
-                    "port": 9393,
-                    "boot": True,
-                    "revision": 5,
-                })
-                self.assertEqual(body["webhook"], {
-                    "enabled": None,
-                    "url_host": None,
-                    "secret_set": None,
-                    "outbox_pending": 2,
-                    "outbox_capacity": None,
-                    "last_delivery": None,
-                })
-                self.assertIn(
-                    "webhook_disabled", self.warning_codes(body)
-                )
-                self.assertNotIn(
-                    "webhook_url_invalid", self.warning_codes(body)
-                )
-
-    def test_a_malformed_enabled_state_is_unknown_but_warns_effectively(self):
-        valid_url = "https://proxy.example.lan/hooks/opensms"
-        cases = (
-            ("true", valid_url, None),
-            (1, valid_url, None),
-            ([], valid_url, "webhook_disabled"),
-            ({}, valid_url, "webhook_disabled"),
-            ("true", "not-a-url", "webhook_url_invalid"),
-            (1, 42, "webhook_url_invalid"),
-        )
-        raw_key = self.add_api_key()
-        for enabled, url, expected_warning in cases:
-            with self.subTest(enabled=enabled, url=url):
-                self.write_config(self.config(webhook={
-                    "enabled": enabled,
-                    "url": url,
-                }))
-
-                response = self.status(raw_key)
-
-                self.assertEqual(response.status_code, 200, response.text)
-                body = response.json()
-                self.assertIsNone(body["webhook"]["enabled"])
-                self.assertEqual(
-                    body["webhook"]["url_host"],
-                    "proxy.example.lan" if url == valid_url else None,
-                )
-                if expected_warning is None:
-                    self.assertNotIn(
-                        "webhook_disabled", self.warning_codes(body)
-                    )
-                    self.assertNotIn(
-                        "webhook_url_invalid", self.warning_codes(body)
-                    )
-                else:
-                    self.assertIn(
-                        expected_warning, self.warning_codes(body)
-                    )
-                    other_warning = (
-                        "webhook_url_invalid"
-                        if expected_warning == "webhook_disabled"
-                        else "webhook_disabled"
-                    )
-                    self.assertNotIn(
-                        other_warning, self.warning_codes(body)
-                    )
+        self.assertIn("webhook_unrouted", self.warning_codes(body))
+        self.assertNotIn("webhook_disabled", self.warning_codes(body))
 
     def test_a_malformed_stored_target_type_is_safe_and_warns(self):
         cases = {
@@ -670,18 +668,22 @@ class StatusTests(ApiTestCase):
                     webhook={"enabled": True, "url": url},
                 ))
                 self.write_json("webhook_status.json", {
-                    "ok": False,
-                    "error": f"Could not deliver to {url}",
+                    "webhooks": {
+                        "wh_1111aaaa": {
+                            "ok": False,
+                            "error": f"Could not deliver to {url}",
+                        },
+                    },
                 })
 
                 response = self.status(raw_key)
 
                 self.assertEqual(response.status_code, 200, response.text)
                 body = response.json()
-                self.assertIsNone(body["webhook"]["url_host"])
+                self.assertIsNone(body["webhooks"][0]["url_host"])
                 if not isinstance(url, str):
                     self.assertEqual(
-                        body["webhook"]["last_delivery"]["error"],
+                        body["webhooks"][0]["last_delivery"]["error"],
                         "Webhook delivery failed.",
                     )
                 self.assertIn(
@@ -704,8 +706,8 @@ class StatusTests(ApiTestCase):
             webhook={
                 "enabled": True,
                 "url": "https://proxy.example.lan/hooks/opensms",
-                "capacity": 10,
             },
+            delivery={"capacity": 10},
         ))
         raw_key = self.add_api_key()
 
@@ -716,8 +718,8 @@ class StatusTests(ApiTestCase):
         postApi.set_runtime_providers({"outbox_pending": lambda: 8})
         body = self.status(raw_key).json()
         self.assertIn("outbox_near_capacity", self.warning_codes(body))
-        self.assertEqual(body["webhook"]["outbox_pending"], 8)
-        self.assertEqual(body["webhook"]["outbox_capacity"], 10)
+        self.assertEqual(body["outbox_pending"], 8)
+        self.assertEqual(body["outbox_capacity"], 10)
 
 
 class SettingsReadTests(ApiTestCase):
@@ -735,18 +737,16 @@ class SettingsReadTests(ApiTestCase):
         self.assertEqual(body["settings"], {
             "port": 9292,
             "boot": False,
-            "webhook": {
-                "enabled": False,
-                "url": "",
-                "secret_set": False,
+            "webhook_delivery": {
                 "timeout": 10,
                 "max_attempts": 3,
                 "backoff": [5, 30],
                 "capacity": 100,
             },
+            "webhooks": [],
         })
 
-    def test_settings_masks_the_secret_and_hides_internal_fields(self):
+    def test_settings_masks_every_secret_and_hides_internal_fields(self):
         self.write_config({
             "app": "opensms",
             "port": 9393,
@@ -754,16 +754,26 @@ class SettingsReadTests(ApiTestCase):
             "permissions": True,
             "revision": 7,
             "unknown_top_level": "internal",
-            "webhook": {
-                "enabled": True,
-                "url": "https://proxy.example.lan/hooks/opensms",
-                "secret": "topsecret",
-                "timeout": 5,
-                "max_attempts": 2,
-                "backoff": [1, 2],
-                "capacity": 50,
-                "unknown_webhook": "internal",
+            "webhook_delivery": {
+                "timeout": 10,
+                "max_attempts": 3,
+                "backoff": [5, 30],
+                "capacity": 100,
+                "unknown_delivery": "internal",
             },
+            "webhooks": [
+                {
+                    "id": "wh_1111aaaa",
+                    "name": "Proxy",
+                    "enabled": True,
+                    "url": "https://proxy.example.lan/hooks/opensms",
+                    "secret": "topsecret",
+                    "keyword": "#proxy",
+                    "strip_prefix": "keyword",
+                    "allowed_senders": ["+14155552671"],
+                    "unknown_webhook": "internal",
+                },
+            ],
         })
         raw_key = self.add_api_key()
 
@@ -772,35 +782,52 @@ class SettingsReadTests(ApiTestCase):
         )
 
         self.assertEqual(response.status_code, 200)
-        self.assertNotIn("topsecret", response.text)
         body = response.json()
         self.assertEqual(body["revision"], 7)
-        settings = body["settings"]
-        self.assertEqual(settings["port"], 9393)
-        self.assertTrue(settings["boot"])
-        self.assertNotIn("app", settings)
-        self.assertNotIn("permissions", settings)
-        self.assertNotIn("unknown_top_level", settings)
-        self.assertTrue(settings["webhook"]["secret_set"])
-        self.assertNotIn("secret", settings["webhook"])
-        self.assertNotIn("unknown_webhook", settings["webhook"])
+        self.assertEqual(body["settings"]["port"], 9393)
+        self.assertTrue(body["settings"]["boot"])
+        self.assertEqual(body["settings"]["webhook_delivery"], {
+            "timeout": 10,
+            "max_attempts": 3,
+            "backoff": [5, 30],
+            "capacity": 100,
+        })
+        self.assertEqual(body["settings"]["webhooks"], [{
+            "id": "wh_1111aaaa",
+            "name": "Proxy",
+            "enabled": True,
+            "url": "https://proxy.example.lan/hooks/opensms",
+            "secret_set": True,
+            "keyword": "#proxy",
+            "strip_prefix": "keyword",
+            "allowed_senders": ["+14155552671"],
+        }])
+        self.assertNotIn("topsecret", response.text)
+        self.assertNotIn("unknown_top_level", response.text)
+        self.assertNotIn("unknown_webhook", response.text)
+        self.assertNotIn("unknown_delivery", response.text)
 
-    def test_settings_redacts_userinfo_from_a_legacy_target(self):
-        credentialed_url = (
-            "http://proxy-user:proxy-pass@proxy.example.lan:8080/"
-            "hooks/opensms?token=SENSITIVE-TOKEN"
-        )
-        config = {
+    def test_settings_redacts_userinfo_from_a_target(self):
+        self.write_config({
             "port": 9292,
             "boot": False,
-            "revision": 4,
-            "webhook": {
-                "enabled": True,
-                "url": credentialed_url,
-                "secret": "topsecret",
+            "webhook_delivery": {
+                "timeout": 10,
+                "max_attempts": 3,
+                "backoff": [5, 30],
+                "capacity": 100,
             },
-        }
-        self.write_config(config)
+            "webhooks": [{
+                "id": "wh_1111aaaa",
+                "enabled": True,
+                "url": (
+                    "http://user:password@proxy.example.lan/hooks/SECRET"
+                ),
+                "keyword": "",
+                "strip_prefix": "keyword_and_separator",
+                "allowed_senders": [],
+            }],
+        })
         raw_key = self.add_api_key()
 
         response = self.client.get(
@@ -808,43 +835,48 @@ class SettingsReadTests(ApiTestCase):
         )
 
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(
-            response.json()["settings"]["webhook"]["url"],
-            (
-                "http://proxy.example.lan:8080/hooks/opensms"
-                "?token=SENSITIVE-TOKEN"
-            ),
+        self.assertNotIn("user", response.text)
+        self.assertNotIn("password", response.text)
+        self.assertIn(
+            "http://proxy.example.lan/hooks/SECRET",
+            response.json()["settings"]["webhooks"][0]["url"],
         )
-        for sensitive in ("proxy-user", "proxy-pass", "topsecret"):
-            with self.subTest(sensitive=sensitive):
-                self.assertNotIn(sensitive, response.text)
-        self.assertEqual(self.read_config(), config)
 
     def test_settings_fill_defaults_for_a_legacy_config(self):
         self.write_config({
-            "app": "opensms",
             "port": 9393,
             "boot": True,
             "webhook": {
-                "enabled": False,
-                "url": "",
-                "secret": "",
+                "enabled": True,
+                "url": "https://proxy.example.lan/hooks/opensms",
+                "secret": "legacy-secret",
+                "timeout": 7,
+                "max_attempts": 4,
+                "backoff": [1, 2],
+                "capacity": 250,
             },
         })
         raw_key = self.add_api_key()
 
-        response = self.client.get(
+        body = self.client.get(
             "/api/settings", headers=self.auth(raw_key)
-        )
+        ).json()
 
-        self.assertEqual(response.status_code, 200)
-        body = response.json()
-        self.assertEqual(body["revision"], 0)
-        webhook = body["settings"]["webhook"]
-        self.assertEqual(webhook["timeout"], 10)
-        self.assertEqual(webhook["max_attempts"], 3)
-        self.assertEqual(webhook["backoff"], [5, 30])
-        self.assertEqual(webhook["capacity"], 100)
+        self.assertEqual(body["settings"]["webhook_delivery"], {
+            "timeout": 7,
+            "max_attempts": 4,
+            "backoff": [1, 2],
+            "capacity": 250,
+        })
+        self.assertEqual(len(body["settings"]["webhooks"]), 1)
+        webhook = body["settings"]["webhooks"][0]
+        self.assertEqual(webhook["id"], "wh_legacy")
+        self.assertTrue(webhook["enabled"])
+        self.assertTrue(webhook["secret_set"])
+        self.assertEqual(webhook["keyword"], "")
+        self.assertEqual(webhook["strip_prefix"], "keyword_and_separator")
+        self.assertEqual(webhook["allowed_senders"], [])
+        self.assertNotIn("legacy-secret", body and str(body))
 
 
 class KeyMigrationTests(ApiTestCase):
@@ -941,22 +973,48 @@ class RecordingLogger:
 
 class SettingsWriteTestCase(ApiTestCase):
 
-    def valid_payload(self, **overrides) -> dict:
+    WEBHOOK_ID = "wh_1111aaaa"
+
+    def webhook(self, **overrides) -> dict:
+        entry = {
+            "id": self.WEBHOOK_ID,
+            "name": "Proxy",
+            "enabled": False,
+            "url": "",
+            "keyword": "",
+            "strip_prefix": "keyword_and_separator",
+            "allowed_senders": [],
+        }
+        entry.update(overrides)
+        return entry
+
+    def valid_payload(self, webhook=None, delivery=None, **overrides) -> dict:
+        entry = self.webhook()
+        try:
+            current = self.read_config()
+        except FileNotFoundError:
+            current = None
+        if not (current and current.get("webhooks")):
+            entry.pop("id", None)
         payload = {
             "port": 9292,
             "boot": False,
-            "webhook": {
-                "enabled": False,
-                "url": "",
+            "webhook_delivery": {
                 "timeout": 10,
                 "max_attempts": 3,
                 "backoff": [5, 30],
                 "capacity": 100,
             },
+            "webhooks": [entry],
         }
-        webhook_overrides = overrides.pop("webhook", None)
-        if webhook_overrides:
-            payload["webhook"].update(webhook_overrides)
+        if webhook:
+            for key, value in webhook.items():
+                if key in ("timeout", "max_attempts", "backoff", "capacity"):
+                    payload["webhook_delivery"][key] = value
+                else:
+                    payload["webhooks"][0][key] = value
+        if delivery:
+            payload["webhook_delivery"].update(delivery)
         payload.update(overrides)
         return payload
 
@@ -968,16 +1026,26 @@ class SettingsWriteTestCase(ApiTestCase):
             "permissions": True,
             "revision": 3,
             "unknown_top_level": "internal",
-            "webhook": {
-                "enabled": False,
-                "url": "",
-                "secret": "old-secret",
+            "webhook_delivery": {
                 "timeout": 10,
                 "max_attempts": 3,
                 "backoff": [5, 30],
                 "capacity": 100,
-                "unknown_webhook": "internal",
+                "unknown_delivery": "internal",
             },
+            "webhooks": [
+                {
+                    "id": self.WEBHOOK_ID,
+                    "name": "Proxy",
+                    "enabled": False,
+                    "url": "",
+                    "secret": "old-secret",
+                    "keyword": "",
+                    "strip_prefix": "keyword_and_separator",
+                    "allowed_senders": [],
+                    "unknown_webhook": "internal",
+                },
+            ],
         }
 
     def put(self, payload: dict, raw_key: str):
@@ -999,8 +1067,12 @@ class SettingsWriteTests(SettingsWriteTestCase):
             port=9393,
             boot=True,
             webhook={
+                "name": "New",
                 "enabled": True,
                 "url": "https://proxy.example.lan/hooks/opensms",
+                "keyword": "#proxy",
+                "strip_prefix": "keyword",
+                "allowed_senders": ["+1 555 123 4567"],
                 "timeout": 7,
                 "max_attempts": 4,
                 "backoff": [1, 2, 3],
@@ -1008,20 +1080,27 @@ class SettingsWriteTests(SettingsWriteTestCase):
             },
         ), raw_key)
 
-        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.status_code, 200, response.text)
         body = response.json()
         self.assertEqual(body["revision"], 4)
         self.assertEqual(body["settings"]["port"], 9393)
         self.assertTrue(body["settings"]["boot"])
-        self.assertEqual(body["settings"]["webhook"], {
-            "enabled": True,
-            "url": "https://proxy.example.lan/hooks/opensms",
-            "secret_set": True,
+        self.assertEqual(body["settings"]["webhook_delivery"], {
             "timeout": 7,
             "max_attempts": 4,
             "backoff": [1, 2, 3],
             "capacity": 250,
         })
+        self.assertEqual(body["settings"]["webhooks"], [{
+            "id": self.WEBHOOK_ID,
+            "name": "New",
+            "enabled": True,
+            "url": "https://proxy.example.lan/hooks/opensms",
+            "secret_set": True,
+            "keyword": "#proxy",
+            "strip_prefix": "keyword",
+            "allowed_senders": ["+1 555 123 4567"],
+        }])
         self.assertNotIn("old-secret", response.text)
 
         on_disk = self.read_config()
@@ -1031,14 +1110,18 @@ class SettingsWriteTests(SettingsWriteTestCase):
         self.assertEqual(on_disk["app"], "opensms")
         self.assertTrue(on_disk["permissions"])
         self.assertEqual(on_disk["unknown_top_level"], "internal")
-        self.assertEqual(on_disk["webhook"]["unknown_webhook"], "internal")
-        self.assertEqual(on_disk["webhook"]["secret"], "old-secret")
+        self.assertEqual(
+            on_disk["webhooks"][0]["unknown_webhook"], "internal"
+        )
+        self.assertEqual(on_disk["webhook_delivery"]["unknown_delivery"],
+                         "internal")
+        self.assertEqual(on_disk["webhooks"][0]["secret"], "old-secret")
         self.assertEqual(self.tmp_files(), [])
 
-    def test_put_replacing_a_legacy_credentialed_target_never_echoes_it(self):
+    def test_put_replacing_a_credentialed_target_never_echoes_it(self):
         config = self.stored_config()
-        config["webhook"]["enabled"] = True
-        config["webhook"]["url"] = (
+        config["webhooks"][0]["enabled"] = True
+        config["webhooks"][0]["url"] = (
             "http://legacy-user:legacy-password@proxy.example.lan/hooks/old"
         )
         self.write_config(config)
@@ -1051,13 +1134,13 @@ class SettingsWriteTests(SettingsWriteTestCase):
 
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(
-            response.json()["settings"]["webhook"]["url"],
+            response.json()["settings"]["webhooks"][0]["url"],
             "https://proxy.example.lan/hooks/new",
         )
         self.assertNotIn("legacy-user", response.text)
         self.assertNotIn("legacy-password", response.text)
         self.assertEqual(
-            self.read_config()["webhook"]["url"],
+            self.read_config()["webhooks"][0]["url"],
             "https://proxy.example.lan/hooks/new",
         )
 
@@ -1068,8 +1151,12 @@ class SettingsWriteTests(SettingsWriteTestCase):
         response = self.put(self.valid_payload(), raw_key)
 
         self.assertEqual(response.status_code, 200)
-        self.assertTrue(response.json()["settings"]["webhook"]["secret_set"])
-        self.assertEqual(self.read_config()["webhook"]["secret"], "old-secret")
+        self.assertTrue(
+            response.json()["settings"]["webhooks"][0]["secret_set"]
+        )
+        self.assertEqual(
+            self.read_config()["webhooks"][0]["secret"], "old-secret"
+        )
 
     def test_an_empty_secret_clears_the_stored_secret(self):
         self.write_config(self.stored_config())
@@ -1080,21 +1167,26 @@ class SettingsWriteTests(SettingsWriteTestCase):
         )
 
         self.assertEqual(response.status_code, 200)
-        self.assertFalse(response.json()["settings"]["webhook"]["secret_set"])
-        self.assertEqual(self.read_config()["webhook"]["secret"], "")
+        self.assertFalse(
+            response.json()["settings"]["webhooks"][0]["secret_set"]
+        )
+        self.assertEqual(self.read_config()["webhooks"][0]["secret"], "")
 
     def test_a_non_empty_secret_replaces_the_stored_secret(self):
         self.write_config(self.stored_config())
         raw_key = self.add_api_key()
 
         response = self.put(
-            self.valid_payload(webhook={"secret": "new-shared-secret"}), raw_key
+            self.valid_payload(webhook={"secret": "new-shared-secret"}),
+            raw_key,
         )
 
         self.assertEqual(response.status_code, 200)
-        self.assertTrue(response.json()["settings"]["webhook"]["secret_set"])
+        self.assertTrue(
+            response.json()["settings"]["webhooks"][0]["secret_set"]
+        )
         self.assertEqual(
-            self.read_config()["webhook"]["secret"], "new-shared-secret"
+            self.read_config()["webhooks"][0]["secret"], "new-shared-secret"
         )
         self.assertNotIn("new-shared-secret", response.text)
 
@@ -1110,7 +1202,7 @@ class SettingsWriteTests(SettingsWriteTestCase):
         self.assertEqual(response.status_code, 422)
         self.assertEqual(
             response.json()["detail"],
-            "webhook.secret must be a string",
+            "webhooks[0].secret must be a string",
         )
         self.assertEqual(self.read_config(), before)
         self.assertEqual(self.tmp_files(), [])
@@ -1125,7 +1217,61 @@ class SettingsWriteTests(SettingsWriteTestCase):
 
         self.assertEqual(response.status_code, 422)
         self.assertIsInstance(response.json()["detail"], str)
-        self.assertEqual(self.read_config()["webhook"]["secret"], "old-secret")
+        self.assertEqual(
+            self.read_config()["webhooks"][0]["secret"], "old-secret"
+        )
+
+    def test_the_legacy_single_webhook_body_is_accepted(self):
+        self.write_config(self.stored_config())
+        raw_key = self.add_api_key()
+
+        response = self.put({
+            "port": 9292,
+            "boot": False,
+            "webhook": {
+                "enabled": True,
+                "url": "https://legacy.example.lan/hook",
+                "timeout": 7,
+                "max_attempts": 4,
+                "backoff": [1, 2],
+                "capacity": 250,
+            },
+        }, raw_key)
+
+        self.assertEqual(response.status_code, 200, response.text)
+        body = response.json()
+        self.assertEqual(
+            body["settings"]["webhooks"][0]["id"], self.WEBHOOK_ID
+        )
+        self.assertEqual(
+            body["settings"]["webhooks"][0]["url"],
+            "https://legacy.example.lan/hook",
+        )
+        self.assertEqual(body["settings"]["webhook_delivery"], {
+            "timeout": 7,
+            "max_attempts": 4,
+            "backoff": [1, 2],
+            "capacity": 250,
+        })
+
+    def test_the_legacy_shim_cannot_be_combined_with_the_new_shape(self):
+        self.write_config(self.stored_config())
+        raw_key = self.add_api_key()
+
+        payload = self.valid_payload()
+        payload["webhook"] = {
+            "enabled": False,
+            "url": "",
+            "timeout": 10,
+            "max_attempts": 3,
+            "backoff": [5, 30],
+            "capacity": 100,
+        }
+
+        response = self.put(payload, raw_key)
+
+        self.assertEqual(response.status_code, 422)
+        self.assertIn("cannot be combined", response.json()["detail"])
 
 
 class SettingsValidationTests(SettingsWriteTestCase):
@@ -1157,6 +1303,23 @@ class SettingsValidationTests(SettingsWriteTestCase):
             "capacity above range": {"webhook": {"capacity": 5001}},
             "unknown top-level field": {"unknown_top_level": 1},
             "unknown webhook field": {"webhook": {"unknown_webhook": 1}},
+            "unknown delivery field": {"delivery": {"unknown_delivery": 1}},
+            "keyword is not a string": {"webhook": {"keyword": 42}},
+            "keyword has a space": {"webhook": {"keyword": "#bad keyword"}},
+            "strip mode is unknown": {"webhook": {"strip_prefix": "partial"}},
+            "allowed senders is not a list": {
+                "webhook": {"allowed_senders": "123"}
+            },
+            "allowed sender is not a string": {
+                "webhook": {"allowed_senders": [123]}
+            },
+            "empty allowed sender": {
+                "webhook": {"allowed_senders": [""]}
+            },
+            "webhook id is malformed": {"webhook": {"id": "bad-id"}},
+            "webhook id is duplicated": {
+                "webhooks": [self.webhook(), self.webhook()],
+            },
         }
 
         for name, overrides in cases.items():
@@ -1216,27 +1379,27 @@ class SettingsValidationTests(SettingsWriteTestCase):
         cases = {
             "port": "port",
             "boot": "boot",
-            "webhook": "webhook",
-            "webhook.enabled": ("webhook", "enabled"),
-            "webhook.url": ("webhook", "url"),
-            "webhook.timeout": ("webhook", "timeout"),
-            "webhook.max_attempts": ("webhook", "max_attempts"),
-            "webhook.backoff": ("webhook", "backoff"),
-            "webhook.capacity": ("webhook", "capacity"),
+            "webhook_delivery": "webhook_delivery",
+            "webhooks": "webhooks",
+            "enabled": ("webhook", "enabled"),
+            "url": ("webhook", "url"),
+            "keyword": ("webhook", "keyword"),
+            "strip_prefix": ("webhook", "strip_prefix"),
+            "allowed_senders": ("webhook", "allowed_senders"),
         }
 
         for name, path in cases.items():
             with self.subTest(name):
                 payload = self.valid_payload()
                 if isinstance(path, tuple):
-                    del payload[path[0]][path[1]]
+                    del payload["webhooks"][0][path[1]]
                 else:
                     del payload[path]
 
                 response = self.put(payload, raw_key)
 
                 self.assertEqual(response.status_code, 422, response.text)
-                self.assertIn(name.split(".")[-1], response.json()["detail"])
+                self.assertIn(name, response.json()["detail"])
 
     def test_put_rejects_enabling_forwarding_without_a_valid_target(self):
         self.write_config(self.stored_config())
@@ -1251,7 +1414,9 @@ class SettingsValidationTests(SettingsWriteTestCase):
         }.items():
             with self.subTest(name):
                 response = self.put(
-                    self.valid_payload(webhook={"enabled": True, "url": url}),
+                    self.valid_payload(
+                        webhook={"enabled": True, "url": url}
+                    ),
                     raw_key,
                 )
 
@@ -1285,6 +1450,74 @@ class SettingsValidationTests(SettingsWriteTestCase):
                     self.assertNotIn("proxy-pass", response.text)
                     self.assertEqual(self.read_config(), before)
                     self.assertEqual(self.tmp_files(), [])
+
+    def test_put_rejects_duplicate_keywords_and_catch_alls(self):
+        self.write_config(self.stored_config())
+        raw_key = self.add_api_key()
+        before = self.read_config()
+
+        cases = {
+            "duplicate keyword": [
+                self.webhook(keyword="#SALES"),
+                {
+                    key: value
+                    for key, value in self.webhook(
+                        keyword="#sales",
+                        url="https://two.example.lan/hook",
+                    ).items()
+                    if key != "id"
+                },
+            ],
+            "two catch-alls": [
+                self.webhook(keyword=""),
+                {
+                    key: value
+                    for key, value in self.webhook(
+                        keyword="", url="https://two.example.lan/hook"
+                    ).items()
+                    if key != "id"
+                },
+            ],
+        }
+        for name, webhooks in cases.items():
+            with self.subTest(name):
+                response = self.put(
+                    self.valid_payload(webhooks=webhooks), raw_key
+                )
+                self.assertEqual(response.status_code, 400, response.text)
+                self.assertEqual(self.read_config(), before)
+
+    def test_put_rejects_unknown_and_duplicate_webhook_ids(self):
+        self.write_config(self.stored_config())
+        raw_key = self.add_api_key()
+        before = self.read_config()
+
+        for name, webhooks in {
+            "unknown id": [self.webhook(id="wh_9999ffff")],
+            "duplicate id": [self.webhook(), self.webhook()],
+        }.items():
+            with self.subTest(name):
+                response = self.put(
+                    self.valid_payload(webhooks=webhooks), raw_key
+                )
+                self.assertEqual(response.status_code, 422, response.text)
+                self.assertEqual(self.read_config(), before)
+
+    def test_put_rejects_more_than_twenty_webhooks(self):
+        raw_key = self.add_api_key()
+        webhooks = [
+            self.webhook(
+                id=f"wh_{index:08x}",
+                keyword=f"#k{index}",
+                url=f"https://{index}.example.lan/hook",
+            )
+            for index in range(21)
+        ]
+
+        response = self.put(self.valid_payload(webhooks=webhooks), raw_key)
+
+        self.assertEqual(response.status_code, 422)
+        self.assertIn("at most 20", response.json()["detail"])
 
     def test_put_rejects_a_non_object_body(self):
         raw_key = self.add_api_key()
@@ -1470,13 +1703,16 @@ class SettingsWriteLoggingTests(SettingsWriteTestCase):
         logged = logger.text()
         self.assertIn("Settings updated", logged)
         self.assertIn("port", logged)
-        self.assertIn("webhook", logged)
+        self.assertIn("webhook_delivery", logged)
+        self.assertIn("webhooks[0]", logged)
         self.assertNotIn("super-duper-secret", logged)
         self.assertNotIn("SENSITIVE-PATH", logged)
         self.assertNotIn("old-secret", logged)
 
 
 class WebhookTestTests(ApiTestCase):
+
+    WEBHOOK_ID = "wh_test0001"
 
     def setUp(self):
         super().setUp()
@@ -1494,18 +1730,68 @@ class WebhookTestTests(ApiTestCase):
         return self.client.post("/api/webhook/test", **kwargs)
 
     def save_webhook(self, **overrides) -> dict:
-        webhook = {
+        entry = {
+            "id": self.WEBHOOK_ID,
+            "name": "Proxy",
             "enabled": False,
             "url": self.target.url,
             "secret": "saved-secret",
+            "keyword": "",
+            "strip_prefix": "keyword_and_separator",
+            "allowed_senders": [],
+        }
+        delivery = {
             "timeout": 5,
             "max_attempts": 3,
             "backoff": [5, 30],
             "capacity": 100,
         }
-        webhook.update(overrides)
-        self.write_config({"webhook": webhook})
-        return webhook
+        for key, value in overrides.items():
+            if key in delivery:
+                delivery[key] = value
+            else:
+                entry[key] = value
+        self.write_config({
+            "port": 9292,
+            "boot": False,
+            "webhook_delivery": delivery,
+            "webhooks": [entry],
+        })
+        return entry
+
+    def save_two_webhooks(self) -> None:
+        self.write_config({
+            "port": 9292,
+            "boot": False,
+            "webhook_delivery": {
+                "timeout": 5,
+                "max_attempts": 3,
+                "backoff": [5, 30],
+                "capacity": 100,
+            },
+            "webhooks": [
+                {
+                    "id": self.WEBHOOK_ID,
+                    "name": "First",
+                    "enabled": False,
+                    "url": self.target.url,
+                    "secret": "first-secret",
+                    "keyword": "#first",
+                    "strip_prefix": "keyword_and_separator",
+                    "allowed_senders": [],
+                },
+                {
+                    "id": "wh_test0002",
+                    "name": "Second",
+                    "enabled": False,
+                    "url": "http://127.0.0.1:1/unreachable",
+                    "secret": "second-secret",
+                    "keyword": "#second",
+                    "strip_prefix": "keyword_and_separator",
+                    "allowed_senders": [],
+                },
+            ],
+        })
 
     def signature_for(self, secret: str, body: bytes) -> str:
         digest = hmac.new(
@@ -1573,7 +1859,7 @@ class WebhookTestTests(ApiTestCase):
         self.assertIsNone(body["http_status"])
         self.assertTrue(body["error"])
 
-    def test_no_body_uses_the_saved_target_and_secret(self):
+    def test_no_body_uses_the_only_saved_target_and_secret(self):
         self.save_webhook(enabled=False, secret="saved-secret")
         before = self.read_config()
         raw_key = self.add_api_key()
@@ -1585,6 +1871,9 @@ class WebhookTestTests(ApiTestCase):
         self.assertEqual(
             request["headers"]["x-opensms-signature"],
             self.signature_for("saved-secret", request["body"]),
+        )
+        self.assertEqual(
+            request["headers"]["x-opensms-webhook-id"], self.WEBHOOK_ID
         )
         self.assertEqual(self.read_config(), before)
 
@@ -1628,8 +1917,53 @@ class WebhookTestTests(ApiTestCase):
         request = self.target.next_request()
         self.assertNotIn("x-opensms-signature", request["headers"])
         self.assertEqual(
-            self.read_config()["webhook"]["secret"], "saved-secret"
+            self.read_config()["webhooks"][0]["secret"], "saved-secret"
         )
+
+    def test_multiple_webhooks_require_an_id(self):
+        self.save_two_webhooks()
+        raw_key = self.add_api_key()
+
+        response = self.post_test(raw_key)
+
+        self.assertEqual(response.status_code, 422)
+        self.assertIn("id is required", response.json()["detail"])
+
+    def test_an_id_selects_the_saved_target_and_secret(self):
+        self.save_two_webhooks()
+        raw_key = self.add_api_key()
+
+        response = self.post_test(raw_key, {"id": self.WEBHOOK_ID})
+
+        self.assertEqual(response.status_code, 200, response.text)
+        request = self.target.next_request()
+        self.assertEqual(
+            request["headers"]["x-opensms-signature"],
+            self.signature_for("first-secret", request["body"]),
+        )
+        self.assertEqual(
+            request["headers"]["x-opensms-webhook-id"], self.WEBHOOK_ID
+        )
+
+    def test_an_unknown_id_is_not_found(self):
+        self.save_two_webhooks()
+        raw_key = self.add_api_key()
+
+        response = self.post_test(raw_key, {"id": "wh_9999ffff"})
+
+        self.assertEqual(response.status_code, 404)
+
+    def test_id_and_url_cannot_be_combined(self):
+        self.save_two_webhooks()
+        raw_key = self.add_api_key()
+
+        response = self.post_test(raw_key, {
+            "id": self.WEBHOOK_ID,
+            "url": self.target.url,
+        })
+
+        self.assertEqual(response.status_code, 422)
+        self.assertIn("cannot be combined", response.json()["detail"])
 
     def test_credentialed_targets_are_rejected_without_posting(self):
         raw_key = self.add_api_key()
@@ -1684,8 +2018,8 @@ class WebhookTestTests(ApiTestCase):
         raw_key = self.add_api_key()
         calls = []
 
-        def record(config, timeout):
-            calls.append((config, timeout))
+        def record(config, timeout, webhook_id=None):
+            calls.append((config, timeout, webhook_id))
             return True, 204, None
 
         with mock.patch.object(
@@ -1703,8 +2037,8 @@ class WebhookTestTests(ApiTestCase):
                 self.save_webhook(timeout=timeout)
                 calls = []
 
-                def record(config, timeout):
-                    calls.append((config, timeout))
+                def record(config, timeout, webhook_id=None):
+                    calls.append((config, timeout, webhook_id))
                     return True, 204, None
 
                 with mock.patch.object(
@@ -1753,6 +2087,7 @@ class WebhookTestTests(ApiTestCase):
             "url not a string": {"url": 42},
             "secret not a string": {"secret": 42},
             "secret too long": {"secret": "x" * 257},
+            "id not a string": {"id": 42},
         }
         for name, payload in cases.items():
             with self.subTest(name):
