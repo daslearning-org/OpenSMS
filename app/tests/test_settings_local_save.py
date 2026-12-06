@@ -36,16 +36,26 @@ class LocalSaveTestCase(unittest.TestCase):
             "permissions": True,
             "revision": 3,
             "unknown_top_level": "internal",
-            "webhook": {
-                "enabled": True,
-                "url": "https://remote.example.lan/hooks/opensms",
-                "secret": "remote-secret",
+            "webhook_delivery": {
                 "timeout": 7,
                 "max_attempts": 4,
                 "backoff": [1, 2, 3],
                 "capacity": 250,
-                "unknown_webhook": "internal",
+                "unknown_delivery": "internal",
             },
+            "webhooks": [
+                {
+                    "id": "wh_11111111",
+                    "name": "Remote",
+                    "enabled": True,
+                    "url": "https://remote.example.lan/hooks/opensms",
+                    "secret": "remote-secret",
+                    "keyword": "#remote",
+                    "strip_prefix": "keyword_and_separator",
+                    "allowed_senders": ["+14155552671"],
+                    "unknown_webhook": "internal",
+                },
+            ],
         }
 
     def write_config(self, config: dict):
@@ -56,12 +66,28 @@ class LocalSaveTestCase(unittest.TestCase):
         with open(self.config_path, encoding="utf-8") as config_file:
             return json.load(config_file)
 
-    def write_remote_settings(self, **webhook_overrides) -> dict:
+    def writable_webhooks(self, current: dict) -> list:
+        return [
+            {
+                key: value
+                for key, value in entry.items()
+                if key != "secret_set"
+            }
+            for entry in settingsSvc.writable_settings(current)["webhooks"]
+        ]
+
+    def write_remote_settings(self, **overrides) -> dict:
         current = settingsSvc.load_settings(self.config_path)
         remote_settings = settingsSvc.writable_settings(current)
         remote_settings["revision"] = current["revision"]
-        remote_settings["webhook"].pop("secret_set")
-        remote_settings["webhook"].update(webhook_overrides)
+        delivery_overrides = overrides.pop("delivery", None)
+        if delivery_overrides:
+            remote_settings["webhook_delivery"].update(delivery_overrides)
+        webhook_overrides = overrides.pop("webhook", None)
+        remote_settings["webhooks"] = self.writable_webhooks(current)
+        if webhook_overrides:
+            remote_settings["webhooks"][0].update(webhook_overrides)
+        remote_settings.update(overrides)
         return settingsSvc.save_settings(self.config_path, remote_settings)
 
     def tmp_files(self) -> list:
@@ -77,40 +103,42 @@ class LocalSaveTestCase(unittest.TestCase):
         form = {
             "port": writable["port"],
             "boot": writable["boot"],
-            "webhook": {
-                "enabled": writable["webhook"]["enabled"],
-                "url": writable["webhook"]["url"],
-            },
+            "revision": current["revision"],
+            "webhooks": self.writable_webhooks(current),
         }
-        webhook_overrides = overrides.pop("webhook", None)
-        if webhook_overrides:
-            form["webhook"].update(webhook_overrides)
         form.update(overrides)
         return form
+
+    def webhook_form(self, **overrides) -> dict:
+        current = settingsSvc.load_settings(self.config_path)
+        entry = self.writable_webhooks(current)[0]
+        entry.update(overrides)
+        return {"webhooks": [entry]}
 
 
 class WritableSettingsTests(LocalSaveTestCase):
 
-    def test_settings_use_the_dispatcher_webhook_defaults(self):
+    def test_settings_use_the_dispatcher_delivery_defaults(self):
         self.assertEqual(
             settingsSvc.default_webhook_settings(),
-            webhookSvc.default_webhook_config(),
+            webhookSvc.default_webhook_delivery(),
         )
 
     def test_default_backoff_lists_are_not_shared(self):
         settings = settingsSvc.default_settings()
-        settings["webhook"]["backoff"].append(1)
+        settings["webhook_delivery"]["backoff"].append(1)
 
         self.assertEqual(
-            settingsSvc.default_settings()["webhook"]["backoff"], [5, 30]
+            settingsSvc.default_settings()["webhook_delivery"]["backoff"],
+            [5, 30],
         )
         self.assertEqual(
-            webhookSvc.default_webhook_config()["backoff"], [5, 30]
+            webhookSvc.default_webhook_delivery()["backoff"], [5, 30]
         )
 
     def test_invalid_stored_retry_values_report_the_effective_defaults(self):
         config = self.stored_config()
-        config["webhook"].update({
+        config["webhook_delivery"].update({
             "timeout": 0,
             "max_attempts": "many",
             "backoff": [],
@@ -122,15 +150,15 @@ class WritableSettingsTests(LocalSaveTestCase):
             settingsSvc.load_settings(self.config_path)
         )
 
-        webhook = writable["webhook"]
-        self.assertEqual(webhook["timeout"], webhookSvc.DEFAULT_TIMEOUT)
+        delivery = writable["webhook_delivery"]
+        self.assertEqual(delivery["timeout"], webhookSvc.DEFAULT_TIMEOUT)
         self.assertEqual(
-            webhook["max_attempts"], webhookSvc.DEFAULT_MAX_ATTEMPTS
+            delivery["max_attempts"], webhookSvc.DEFAULT_MAX_ATTEMPTS
         )
         self.assertEqual(
-            webhook["backoff"], list(webhookSvc.DEFAULT_BACKOFF)
+            delivery["backoff"], list(webhookSvc.DEFAULT_BACKOFF)
         )
-        self.assertEqual(webhook["capacity"], webhookSvc.DEFAULT_CAPACITY)
+        self.assertEqual(delivery["capacity"], webhookSvc.DEFAULT_CAPACITY)
 
 
 class LocalSaveMergeTests(LocalSaveTestCase):
@@ -143,67 +171,66 @@ class LocalSaveMergeTests(LocalSaveTestCase):
 
         self.assertEqual(saved["revision"], 4)
         self.assertEqual(saved["port"], 9393)
-        webhook = saved["webhook"]
+        webhook = saved["webhooks"][0]
         self.assertEqual(
             webhook["url"], "https://remote.example.lan/hooks/opensms"
         )
         self.assertEqual(webhook["secret"], "remote-secret")
         on_disk = self.read_config()
         self.assertEqual(on_disk["revision"], 4)
-        self.assertEqual(on_disk["webhook"]["url"], webhook["url"])
-        self.assertEqual(on_disk["webhook"]["secret"], "remote-secret")
+        self.assertEqual(on_disk["webhooks"][0]["url"], webhook["url"])
+        self.assertEqual(on_disk["webhooks"][0]["secret"], "remote-secret")
 
     def test_fields_the_form_does_not_own_keep_their_freshly_read_values(self):
-        # A port-only local save must not touch the Webhook at all.
+        # A port-only local save must not touch the Webhooks at all.
         form = {"port": 9393}
 
         saved = settingsSvc.save_local_settings(self.config_path, form)
 
-        webhook = saved["webhook"]
+        webhook = saved["webhooks"][0]
         self.assertEqual(
             webhook["url"], "https://remote.example.lan/hooks/opensms"
         )
         self.assertEqual(webhook["secret"], "remote-secret")
-        self.assertEqual(webhook["timeout"], 7)
-        self.assertEqual(webhook["max_attempts"], 4)
-        self.assertEqual(webhook["backoff"], [1, 2, 3])
-        self.assertEqual(webhook["capacity"], 250)
+        self.assertEqual(saved["webhook_delivery"]["timeout"], 7)
+        self.assertEqual(saved["webhook_delivery"]["max_attempts"], 4)
+        self.assertEqual(saved["webhook_delivery"]["backoff"], [1, 2, 3])
+        self.assertEqual(saved["webhook_delivery"]["capacity"], 250)
         self.assertEqual(saved["unknown_top_level"], "internal")
         self.assertEqual(webhook["unknown_webhook"], "internal")
         self.assertEqual(saved["permissions"], True)
         self.assertEqual(self.read_config(), saved)
 
     def test_an_untouched_secret_keeps_the_stored_value(self):
-        form = {
-            "webhook": {
-                "enabled": True,
-                "url": "https://new.example.lan/hooks/opensms",
-            }
-        }
+        form = self.webhook_form(
+            url="https://new.example.lan/hooks/opensms"
+        )
 
         saved = settingsSvc.save_local_settings(self.config_path, form)
 
         self.assertEqual(
-            saved["webhook"]["url"],
+            saved["webhooks"][0]["url"],
             "https://new.example.lan/hooks/opensms",
         )
-        self.assertEqual(saved["webhook"]["secret"], "remote-secret")
+        self.assertEqual(saved["webhooks"][0]["secret"], "remote-secret")
 
     def test_an_edited_secret_replaces_the_stored_value(self):
-        form = {"webhook": {"secret": "local-secret"}}
+        form = self.webhook_form(secret="local-secret")
 
         saved = settingsSvc.save_local_settings(self.config_path, form)
 
-        self.assertEqual(saved["webhook"]["secret"], "local-secret")
-        self.assertEqual(self.read_config()["webhook"]["secret"], "local-secret")
+        self.assertEqual(saved["webhooks"][0]["secret"], "local-secret")
+        self.assertEqual(
+            self.read_config()["webhooks"][0]["secret"], "local-secret"
+        )
 
     def test_clearing_the_secret_field_clears_the_stored_secret(self):
-        form = {"webhook": {"secret": ""}}
+        form = self.webhook_form(secret="")
 
         saved = settingsSvc.save_local_settings(self.config_path, form)
 
-        self.assertEqual(saved["webhook"]["secret"], "")
-        self.assertEqual(self.read_config()["webhook"]["secret"], "")
+        self.assertEqual(saved["webhooks"][0]["secret"], "")
+        self.assertEqual(self.read_config()["webhooks"][0]["secret"], "")
 
     def test_a_legacy_config_gains_defaults_and_keeps_a_saved_port(self):
         self.write_config({
@@ -217,53 +244,101 @@ class LocalSaveMergeTests(LocalSaveTestCase):
             },
         })
 
-        saved = settingsSvc.save_local_settings(self.config_path, {"port": 9393})
+        saved = settingsSvc.save_local_settings(
+            self.config_path, {"port": 9393}
+        )
 
         self.assertEqual(saved["revision"], 1)
         self.assertEqual(saved["port"], 9393)
-        self.assertEqual(saved["webhook"]["timeout"], 10)
-        self.assertEqual(saved["webhook"]["max_attempts"], 3)
-        self.assertEqual(saved["webhook"]["backoff"], [5, 30])
-        self.assertEqual(saved["webhook"]["capacity"], 100)
+        self.assertEqual(saved["webhooks"][0]["id"], "wh_legacy")
+        self.assertEqual(saved["webhook_delivery"]["timeout"], 10)
+        self.assertEqual(saved["webhook_delivery"]["max_attempts"], 3)
+        self.assertEqual(
+            saved["webhook_delivery"]["backoff"], [5, 30]
+        )
+        self.assertEqual(saved["webhook_delivery"]["capacity"], 100)
+
+    def test_a_local_save_adds_and_removes_webhooks(self):
+        current = settingsSvc.load_settings(self.config_path)
+        form = self.screen_form(current)
+        form["webhooks"] = [
+            {
+                "name": "Second",
+                "enabled": True,
+                "url": "https://second.example.lan/hook",
+                "keyword": "#second",
+                "strip_prefix": "keyword",
+                "allowed_senders": [],
+            }
+        ]
+
+        saved = settingsSvc.save_local_settings(self.config_path, form)
+
+        self.assertEqual(len(saved["webhooks"]), 1)
+        self.assertEqual(saved["webhooks"][0]["name"], "Second")
+        self.assertNotEqual(saved["webhooks"][0]["id"], "wh_11111111")
+        self.assertEqual(saved["webhooks"][0]["secret"], "")
 
 
 class StaleSettingsFormRegressionTests(LocalSaveTestCase):
 
-    def test_saving_a_stale_form_preserves_remote_target_and_retry_policy(self):
-        # The screen snapshots only edited fields before the remote write. It
-        # is not reloaded before this stale form is saved.
-        stale_form = {"port": 9393}
+    def test_a_stale_full_save_is_rejected(self):
+        current = settingsSvc.load_settings(self.config_path)
+        stale_form = self.screen_form(current, port=9393)
         self.write_remote_settings(
-            url="https://remote-after-open.example.lan/hooks/opensms",
-            timeout=11,
-            max_attempts=6,
-            backoff=[2, 4, 8],
-            capacity=300,
+            webhook={
+                "url": "https://remote-after-open.example.lan/hooks/opensms",
+            },
+            delivery={
+                "timeout": 11,
+                "max_attempts": 6,
+                "backoff": [2, 4, 8],
+                "capacity": 300,
+            },
         )
+        before = self.read_config()
 
-        saved = settingsSvc.save_local_settings(self.config_path, stale_form)
+        with self.assertRaises(settingsSvc.SettingsRevisionConflict):
+            settingsSvc.save_local_settings(self.config_path, stale_form)
 
-        self.assertEqual(saved["revision"], 5)
-        self.assertEqual(saved["port"], 9393)
-        webhook = saved["webhook"]
+        self.assertEqual(self.read_config(), before)
+        self.assertEqual(before["revision"], 4)
         self.assertEqual(
-            webhook["url"], "https://remote-after-open.example.lan/hooks/opensms"
+            before["webhooks"][0]["url"],
+            "https://remote-after-open.example.lan/hooks/opensms",
         )
-        self.assertEqual(webhook["timeout"], 11)
-        self.assertEqual(webhook["max_attempts"], 6)
-        self.assertEqual(webhook["backoff"], [2, 4, 8])
-        self.assertEqual(webhook["capacity"], 300)
-        self.assertEqual(webhook["secret"], "remote-secret")
-        self.assertEqual(saved["unknown_top_level"], "internal")
-        self.assertEqual(webhook["unknown_webhook"], "internal")
-        self.assertEqual(self.read_config(), saved)
+        self.assertEqual(before["webhook_delivery"]["timeout"], 11)
         self.assertEqual(self.tmp_files(), [])
+
+    def test_a_save_without_a_revision_still_keeps_remote_webhook_changes(self):
+        # The auto-start switch and permission flow deliberately write only
+        # their own field, without a Revision, and must not replace cards.
+        self.write_remote_settings(
+            webhook={
+                "url": "https://remote-after-open.example.lan/hooks/opensms",
+            },
+            delivery={"timeout": 11},
+        )
+
+        saved = settingsSvc.save_local_settings(
+            self.config_path, {"boot": True}
+        )
+
+        self.assertTrue(saved["boot"])
+        self.assertEqual(
+            saved["webhooks"][0]["url"],
+            "https://remote-after-open.example.lan/hooks/opensms",
+        )
+        self.assertEqual(saved["webhook_delivery"]["timeout"], 11)
+        self.assertEqual(saved["webhooks"][0]["secret"], "remote-secret")
 
     def test_an_invalid_stale_form_rejects_the_whole_save(self):
         stale_form = {"port": settingsSvc.PORT_MIN - 1}
         self.write_remote_settings(
-            url="https://remote-after-open.example.lan/hooks/opensms",
-            timeout=11,
+            webhook={
+                "url": "https://remote-after-open.example.lan/hooks/opensms",
+            },
+            delivery={"timeout": 11},
         )
         before = self.read_config()
 
@@ -273,12 +348,12 @@ class StaleSettingsFormRegressionTests(LocalSaveTestCase):
         self.assertEqual(self.read_config(), before)
         self.assertEqual(before["revision"], 4)
         self.assertEqual(
-            before["webhook"]["url"],
+            before["webhooks"][0]["url"],
             "https://remote-after-open.example.lan/hooks/opensms",
         )
-        self.assertEqual(before["webhook"]["timeout"], 11)
+        self.assertEqual(before["webhook_delivery"]["timeout"], 11)
         self.assertEqual(before["unknown_top_level"], "internal")
-        self.assertEqual(before["webhook"]["unknown_webhook"], "internal")
+        self.assertEqual(before["webhooks"][0]["unknown_webhook"], "internal")
         self.assertEqual(self.tmp_files(), [])
 
 
@@ -290,12 +365,16 @@ class PermissionConfirmationSaveTests(LocalSaveTestCase):
         stale = settingsSvc.load_settings(self.config_path)
         self.assertEqual(stale["revision"], 3)
         self.write_remote_settings(
-            url="https://remote-after-open.example.lan/hooks/opensms",
-            secret="remote-after-open-secret",
-            timeout=11,
-            max_attempts=6,
-            backoff=[2, 4, 8],
-            capacity=300,
+            webhook={
+                "url": "https://remote-after-open.example.lan/hooks/opensms",
+                "secret": "remote-after-open-secret",
+            },
+            delivery={
+                "timeout": 11,
+                "max_attempts": 6,
+                "backoff": [2, 4, 8],
+                "capacity": 300,
+            },
         )
 
         saved = settingsSvc.save_local_settings(
@@ -304,15 +383,15 @@ class PermissionConfirmationSaveTests(LocalSaveTestCase):
 
         self.assertEqual(saved["revision"], 5)
         self.assertEqual(saved["permissions"], True)
-        webhook = saved["webhook"]
+        webhook = saved["webhooks"][0]
         self.assertEqual(
             webhook["url"], "https://remote-after-open.example.lan/hooks/opensms"
         )
         self.assertEqual(webhook["secret"], "remote-after-open-secret")
-        self.assertEqual(webhook["timeout"], 11)
-        self.assertEqual(webhook["max_attempts"], 6)
-        self.assertEqual(webhook["backoff"], [2, 4, 8])
-        self.assertEqual(webhook["capacity"], 300)
+        self.assertEqual(saved["webhook_delivery"]["timeout"], 11)
+        self.assertEqual(saved["webhook_delivery"]["max_attempts"], 6)
+        self.assertEqual(saved["webhook_delivery"]["backoff"], [2, 4, 8])
+        self.assertEqual(saved["webhook_delivery"]["capacity"], 300)
         self.assertEqual(saved["unknown_top_level"], "internal")
         self.assertEqual(webhook["unknown_webhook"], "internal")
         self.assertEqual(self.read_config(), saved)
@@ -357,12 +436,7 @@ class LocalSaveValidationTests(LocalSaveTestCase):
         for url in ("", "not-a-url", "ftp://proxy.example.lan/hooks", "http:///x"):
             with self.subTest(url=url):
                 self.assert_rejected(
-                    {
-                        "webhook": {
-                            "enabled": True,
-                            "url": url,
-                        }
-                    },
+                    self.webhook_form(enabled=True, url=url),
                     settingsSvc.SettingsRuleError,
                 )
 
@@ -372,18 +446,16 @@ class LocalSaveValidationTests(LocalSaveTestCase):
         )
         for enabled in (True, False):
             with self.subTest(enabled=enabled):
-                config = self.stored_config()
-                config["webhook"]["enabled"] = enabled
-                self.write_config(config)
-
                 self.assert_rejected(
-                    {"webhook": {"url": credentialed_url}},
+                    self.webhook_form(
+                        enabled=enabled, url=credentialed_url
+                    ),
                     settingsSvc.SettingsRuleError,
                 )
 
     def test_an_unrelated_save_cannot_preserve_a_legacy_credentialed_target(self):
         config = self.stored_config()
-        config["webhook"]["url"] = (
+        config["webhooks"][0]["url"] = (
             "http://legacy-user:legacy-password@remote.example.lan/"
             "hooks/opensms"
         )

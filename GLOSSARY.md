@@ -1,6 +1,6 @@
 # OpenSMS
 
-OpenSMS turns a phone or a USB modem into a local SMS gateway: it sends SMS on request and notifies a configured endpoint when SMS arrives.
+OpenSMS turns a phone or a USB modem into a local SMS gateway: it sends SMS on request and notifies one or more configured endpoints when SMS arrives.
 
 ## Language
 
@@ -9,8 +9,12 @@ An SMS received by the device's SIM, as opposed to one sent through the OpenSMS 
 _Avoid_: incoming message, received text, downlink
 
 **Webhook**:
-A notification that OpenSMS delivers over HTTP to announce an event, such as an Inbound SMS.
-_Avoid_: callback, post, push
+A configured destination and its routing rule. A Webhook has an id, a Webhook target, an optional signing secret, a Route keyword, a prefix stripping mode, and a Sender allowlist.
+_Avoid_: callback, endpoint, route
+
+**Webhook delivery**:
+One HTTP notification that OpenSMS attempts for a Webhook, with its own delivery id and status.
+_Avoid_: callback, post, push, send
 
 **Webhook target**:
 The URL that Webhooks are delivered to.
@@ -20,12 +24,32 @@ _Avoid_: endpoint, destination, webhook URL
 One HTTP request made while trying to deliver a Webhook.
 _Avoid_: retry, send, try
 
+**Route keyword**:
+The case-insensitive prefix that selects a Webhook when two or more are enabled, such as `#sales`. It must be followed by `:` or whitespace.
+_Avoid_: tag, prefix, filter
+
+**Catch-all Webhook**:
+The single Webhook with an empty Route keyword. It receives Inbound SMS that match no other Route keyword when two or more Webhooks are enabled.
+_Avoid_: default webhook, fallback
+
+**Sender allowlist**:
+The per-Webhook list of phone numbers or alphanumeric sender IDs whose SMS may be forwarded. An empty list allows every sender.
+_Avoid_: whitelist, filter, allowed numbers
+
+**Delivery policy**:
+The shared `timeout`, `max_attempts`, `backoff`, and Outbox `capacity` that apply to every Webhook.
+_Avoid_: retry settings, webhook config
+
+**Outbox lane**:
+The per-Webhook FIFO of pending Webhook deliveries. One lane in backoff does not block another lane.
+_Avoid_: queue, partition
+
 **Outbox**:
-The persisted queue of Webhooks that are waiting to be delivered.
+The persisted queue of Webhook deliveries that are waiting to be delivered.
 _Avoid_: queue, buffer, backlog
 
 **Settings**:
-The operator-chosen configuration that OpenSMS keeps across restarts: the API port, whether the server starts at launch, and the Webhook configuration.
+The operator-chosen configuration that OpenSMS keeps across restarts: the API port, whether the server starts at launch, the Webhooks, and the Delivery policy.
 _Avoid_: config, preferences, options
 
 **Revision**:

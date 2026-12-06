@@ -4,6 +4,7 @@ os.environ['KIVY_GL_BACKEND'] = 'sdl2'
 #Config.set("graphics", "multisamples", "0")
 import sys
 import json
+import re
 import tempfile
 from threading import Thread, Lock
 
@@ -37,22 +38,20 @@ from kivymd.uix.dialog import MDDialog, MDDialogHeadlineText, MDDialogSupporting
 
 # import screens (else pyinstaller may ignore it)
 from screens.mainScr import ButtonControl, EndPointUrl, DocButton, SerialCard
-from screens.settings import SettingsBox, ApiKeyTxtbox
+from screens.settings import SettingsBox, ApiKeyTxtbox, WebhookCard
 
 # import services
 from services import settingsSvc, controlSvc
 from services.postApi import has_api_keys, generate_new_api_key
 from services.netSvc import get_network_ips
-from services.config import __version__, app_name
 from services.webhookSvc import (
-    default_webhook_config,
+    DEFAULT_STRIP_MODE,
+    MAX_WEBHOOKS,
     format_webhook_status,
-    get_webhook_config,
     is_valid_target,
-    normalize_webhook_config,
-    read_webhook_status,
+    normalize_webhook_delivery,
+    read_webhook_statuses,
     send_test_webhook,
-    target_host,
 )
 
 # IMPORTANT: Set this property for keyboard behaviour
@@ -123,19 +122,10 @@ class OpenSmsApp(MDApp):
         self.serial_started = False
         self.serial_dropdown_menu = None
         self.webhook_status_path = None
-        self.webhook_switch_guard = False
         self.port_loaded = None
         self.boot_loaded = False
-        self.webhook_enabled_loaded = False
-        self.webhook_url_loaded = ""
-        self.webhook_secret_loaded = ""
-        self.config_template = {
-            "app": app_name,
-            "port": 9292,
-            "boot": False,
-            "permissions": False,
-            "webhook": default_webhook_config(),
-        }
+        self.webhook_cards = []
+        self.config_template = settingsSvc.default_settings()
         self.req_template = {
             "port": 9292,
             "server": "stop",
@@ -231,13 +221,18 @@ class OpenSmsApp(MDApp):
             self.config_template["permissions"] = bool(
                 saved_config.get("permissions", False)
             )
-            webhook_cfg = normalize_webhook_config(saved_config.get("webhook"))
+            webhook_cfg = settingsSvc.writable_settings(
+                self.config_template
+            )
+            enabled_webhooks = [
+                webhook for webhook in webhook_cfg["webhooks"]
+                if webhook["enabled"]
+            ]
             print(
                 "start config check: "
                 f"port={self.config_template['port']}, "
                 f"boot={self.config_template['boot']}, "
-                f"webhook enabled={webhook_cfg['enabled']}, "
-                f"target={target_host(webhook_cfg['url']) or 'unknown'}"
+                f"webhooks enabled={len(enabled_webhooks)}"
             )
             self.req_template["port"] = int(self.config_template["port"])
             start_on_launch = self.config_template["boot"]
@@ -662,10 +657,21 @@ class OpenSmsApp(MDApp):
 
     ## Settings sections
     def save_settings(self, instance=None, control_txt="none"):
-        boot = None
         if control_txt == "switch":
             boot = not self.config_template["boot"]
-        form = self.read_settings_form(boot=boot)
+            saved = self.persist_local_settings({"boot": boot})
+            if saved is None:
+                self.root.ids.settings_scr.ids.auto_start_sw.active = (
+                    self.config_template["boot"]
+                )
+                return
+            self.config_template = dict(saved)
+            self.boot_loaded = bool(saved.get("boot"))
+            Clock.schedule_once(lambda dt: self.show_toast_msg(
+                "Auto start " + ("enabled" if boot else "disabled")
+            ))
+            return
+        form = self.read_settings_form()
         if form is None:
             return
         if not self.persist_settings_form(form):
@@ -699,124 +705,55 @@ class OpenSmsApp(MDApp):
         boot_value = self.config_template["boot"] if boot is None else boot
         if boot_value != self.boot_loaded:
             form["boot"] = boot_value
-        webhook = self.read_webhook_form()
-        if webhook is None:
-            return None
-        form["webhook"] = webhook
+        form["webhooks"] = [card.read() for card in self.webhook_cards]
+        form["revision"] = settingsSvc.get_revision(self.config_template)
         return form
 
-    def read_webhook_inputs(self):
-        settings = self.root.ids.settings_scr.ids
-        return (
-            bool(settings.webhook_sw.active),
-            settings.webhook_url_inp.text.strip(),
-            settings.webhook_secret_inp.text.strip(),
-        )
-
-    def read_webhook_form(self):
-        """Return the Webhook fields the operator edited, or None when invalid.
-
-        The secret and target follow the same rule as the port: an untouched
-        field is omitted, so a change made over the network is preserved.
-        """
-        enabled, url, secret = self.read_webhook_inputs()
-        if not self.validate_webhook(enabled, url):
-            return None
-        webhook = {}
-        if enabled != self.webhook_enabled_loaded:
-            webhook["enabled"] = enabled
-        if url != self.webhook_url_loaded:
-            webhook["url"] = url
-        if secret != self.webhook_secret_loaded:
-            webhook["secret"] = secret
-        return webhook
-
-    def persist_settings_form(self, form, *, refresh_webhook_only=False):
+    def persist_settings_form(self, form):
         """Merge the form over fresh Settings and persist it atomically."""
         saved = self.persist_local_settings(form)
         if saved is None:
             return False
-        self.apply_persisted_settings(
-            saved, refresh_webhook_only=refresh_webhook_only
-        )
+        self.apply_persisted_settings(saved)
         return True
 
     def persist_local_settings(self, form):
         """Save local fields, reporting validation errors on Kivy's thread."""
         try:
             return settingsSvc.save_local_settings(self.app_config, form)
+        except settingsSvc.SettingsRevisionConflict:
+            Clock.schedule_once(lambda dt: self.show_toast_msg(
+                "Settings changed elsewhere — reloaded", is_error=True
+            ))
+            Clock.schedule_once(
+                lambda dt: self.reload_settings_config()
+            )
+            return None
         except settingsSvc.SettingsValidationError as exc:
             message = str(exc)
+            self._expand_error_card(message)
             Clock.schedule_once(
                 lambda dt: self.show_toast_msg(message, is_error=True)
             )
             return None
 
-    def apply_persisted_settings(
-        self, settings: dict, *, refresh_webhook_only: bool = False
-    ):
+    def _expand_error_card(self, message):
+        match = re.search(r"webhooks\[(\d+)\]", message or "")
+        if not match:
+            return
+        index = int(match.group(1))
+        if 0 <= index < len(self.webhook_cards):
+            card = self.webhook_cards[index]
+            card.expanded = True
+            card.expand_text = "Hide"
+
+    def apply_persisted_settings(self, settings: dict):
         """Adopt freshly persisted Settings and show them."""
         self.config_template = dict(settings)
         self.req_template["port"] = int(
             self.config_template.get("port") or settingsSvc.DEFAULT_PORT
         )
-        if refresh_webhook_only:
-            # A Webhook-only save must not overwrite an unsaved port edit.
-            self.refresh_webhook_view()
-        else:
-            self.refresh_settings_view()
-
-    def webhook_switch_active(self, instance, value):
-        """Apply the toggle immediately, instead of waiting for Save.
-
-        on_active carries the new value; reading `active` from on_release is
-        one event too early and saved the previous state.
-        """
-        if self.webhook_switch_guard:
-            return
-        webhook = self.read_webhook_form()
-        if webhook is None:
-            self.webhook_switch_guard = True
-            instance.active = False
-            self.webhook_switch_guard = False
-            return
-        if not self.persist_settings_form(
-            {"webhook": webhook}, refresh_webhook_only=True
-        ):
-            self.refresh_webhook_view()
-            return
-        self.show_toast_msg(
-            "Webhook enabled" if bool(value) else "Webhook disabled"
-        )
-
-    def validate_webhook(self, enabled: bool, url: str) -> bool:
-        # Turning it off must always be possible, even with a stale URL.
-        if not enabled:
-            return True
-        if not is_valid_target(url):
-            self.show_toast_msg(
-                "Add a valid http:// or https:// webhook URL first",
-                is_error=True,
-            )
-            return False
-        return True
-
-    def refresh_webhook_view(self):
-        webhook = normalize_webhook_config(
-            self.config_template.get("webhook")
-        )
-        settings = self.root.ids.settings_scr.ids
-        self.webhook_switch_guard = True
-        try:
-            settings.webhook_sw.active = webhook["enabled"]
-        finally:
-            self.webhook_switch_guard = False
-        settings.webhook_url_inp.text = webhook["url"]
-        settings.webhook_secret_inp.text = webhook["secret"]
-        self.webhook_enabled_loaded = webhook["enabled"]
-        self.webhook_url_loaded = webhook["url"].strip()
-        self.webhook_secret_loaded = webhook["secret"].strip()
-        self.refresh_webhook_status()
+        self.refresh_settings_view()
 
     def reload_settings_config(self):
         """Re-read persisted Settings (e.g. after an external change)."""
@@ -826,61 +763,199 @@ class OpenSmsApp(MDApp):
             settingsSvc.load_settings(self.app_config)
         )
 
+    def refresh_webhook_view(self):
+        settings = self.root.ids.settings_scr.ids
+        expanded = {
+            card.webhook.get("id"): card.expanded
+            for card in self.webhook_cards
+            if card.webhook.get("id")
+        }
+        writable = settingsSvc.writable_settings(self.config_template)
+        self.webhook_cards = []
+        for index, entry in enumerate(writable["webhooks"]):
+            card = WebhookCard(self, entry, index)
+            if entry.get("id") in expanded:
+                card.expanded = expanded[entry["id"]]
+                card.expand_text = "Hide" if card.expanded else "Edit"
+            self.webhook_cards.append(card)
+        self._render_webhook_cards(settings)
+
+    def _render_webhook_cards(self, settings=None):
+        if settings is None:
+            settings = self.root.ids.settings_scr.ids
+        box = settings.webhook_cards_box
+        box.clear_widgets()
+        if not self.webhook_cards:
+            empty = MDLabel(
+                text=(
+                    "No Webhooks configured yet.\n"
+                    "Add one to forward Inbound SMS."
+                ),
+                halign="center",
+                size_hint_y=None,
+                height=dp(56),
+            )
+            box.add_widget(empty)
+        for card in self.webhook_cards:
+            box.add_widget(card)
+        self._refresh_routing_visibility()
+        self._update_add_button(settings)
+        self.refresh_webhook_status()
+
+    def _refresh_routing_visibility(self):
+        visible = len(self.webhook_cards) >= 2
+        for card in self.webhook_cards:
+            card.set_routing_visible(visible)
+
+    def _update_add_button(self, settings=None):
+        if settings is None:
+            settings = self.root.ids.settings_scr.ids
+        settings.add_webhook_btn.disabled = (
+            len(self.webhook_cards) >= MAX_WEBHOOKS
+        )
+
+    def add_webhook_card(self, instance=None):
+        if len(self.webhook_cards) >= MAX_WEBHOOKS:
+            self.show_toast_msg(
+                f"At most {MAX_WEBHOOKS} Webhooks are supported",
+                is_error=True,
+            )
+            return
+        entry = {
+            "name": "",
+            "enabled": False,
+            "url": "",
+            "secret_set": False,
+            "keyword": "",
+            "strip_prefix": DEFAULT_STRIP_MODE,
+            "allowed_senders": [],
+        }
+        card = WebhookCard(self, entry, len(self.webhook_cards))
+        self.webhook_cards.append(card)
+        self._render_webhook_cards()
+
+    def delete_webhook_card(self, card):
+        def confirm(instance=None):
+            self.txt_dialog_closer()
+            if card not in self.webhook_cards:
+                return
+            self.webhook_cards.remove(card)
+            for index, remaining in enumerate(self.webhook_cards):
+                remaining.index = index
+                remaining._update_title()
+            self._render_webhook_cards()
+
+        buttons = MDDialogButtonContainer(
+            Widget(),
+            MDButton(
+                MDButtonText(text="Cancel"),
+                style="text",
+                on_release=self.txt_dialog_closer,
+            ),
+            MDButton(
+                MDButtonText(
+                    text="Delete",
+                    theme_text_color="Custom",
+                    text_color="red",
+                ),
+                style="text",
+                on_release=confirm,
+            ),
+            spacing="8dp",
+        )
+        self.show_text_dialog(
+            "Delete Webhook",
+            (
+                f"Delete \"{card.title_text}\"? Pending deliveries for this "
+                "Webhook will be dropped when you Save."
+            ),
+            None,
+            buttons,
+        )
+
     def refresh_webhook_status(self):
         if not self.webhook_status_path:
             return
-        status = read_webhook_status(self.webhook_status_path)
-        self.root.ids.settings_scr.ids.webhook_status_lbl.text = (
-            format_webhook_status(status)
-        )
+        statuses = read_webhook_statuses(self.webhook_status_path)
+        for card in self.webhook_cards:
+            webhook_id = card.webhook.get("id")
+            if not webhook_id:
+                card.set_status("No deliveries yet")
+            else:
+                card.set_status(
+                    format_webhook_status(statuses.get(webhook_id))
+                )
 
     def get_webhook_test_timeout(self) -> int:
         """Return the normalized timeout from fresh or loaded Settings."""
         config_template = getattr(self, "config_template", None)
-        fallback = (
-            config_template.get("webhook")
+        delivery = (
+            config_template.get("webhook_delivery")
             if isinstance(config_template, dict)
             else None
         )
-        webhook = get_webhook_config(
-            getattr(self, "app_config", None),
-            fallback=fallback,
-        )
-        return webhook["timeout"]
+        return normalize_webhook_delivery(delivery)["timeout"]
 
-    def send_webhook_test(self, instance=None):
-        webhook_enabled, webhook_url, webhook_secret = self.read_webhook_inputs()
-        # A test always needs a URL, even while the toggle is off.
-        if not self.validate_webhook(True, webhook_url):
+    def test_webhook_card(self, card):
+        url = (card.ids.url_inp.text or "").strip()
+        secret = card.ids.secret_inp.text or ""
+        if (
+            not secret
+            and not card.secret_cleared
+            and card.webhook.get("id")
+            and card.webhook.get("secret_set")
+        ):
+            current = settingsSvc.load_settings(self.app_config)
+            for entry in current.get("webhooks") or []:
+                if (
+                    isinstance(entry, dict)
+                    and entry.get("id") == card.webhook["id"]
+                ):
+                    secret = entry.get("secret") or ""
+                    break
+        if not is_valid_target(url):
+            card.expanded = True
+            card.expand_text = "Hide"
+            self.show_toast_msg(
+                "Add a valid http:// or https:// webhook URL first",
+                is_error=True,
+            )
             return
-        self.root.ids.settings_scr.ids.webhook_status_lbl.text = (
-            "Sending test webhook..."
-        )
-        config = {"url": webhook_url, "secret": webhook_secret}
-        timeout = self.get_webhook_test_timeout()
+        card.set_status("Sending test webhook...")
         Thread(
             target=self.run_webhook_test,
-            kwargs={"config": config, "timeout": timeout},
+            kwargs={
+                "config": {"url": url, "secret": secret},
+                "timeout": self.get_webhook_test_timeout(),
+                "webhook_id": card.webhook.get("id"),
+                "callback": card.set_status,
+            },
             daemon=True,
         ).start()
 
-    def run_webhook_test(self, config: dict, timeout=None):
+    def run_webhook_test(
+        self, config: dict, timeout=None, webhook_id=None, callback=None
+    ):
         if timeout is None:
             timeout = self.get_webhook_test_timeout()
         else:
-            timeout = normalize_webhook_config({"timeout": timeout})["timeout"]
-        ok, status, error = send_test_webhook(config, timeout=timeout)
-        Clock.schedule_once(
-            lambda dt: self.show_webhook_test_result(ok, status, error)
+            timeout = normalize_webhook_delivery(
+                {"timeout": timeout}
+            )["timeout"]
+        ok, status, error = send_test_webhook(
+            config, timeout=timeout, webhook_id=webhook_id
         )
-
-    def show_webhook_test_result(self, ok: bool, status, error):
         if ok:
             text = f"Test delivered (HTTP {status})"
         else:
             text = f"Test failed: {error or status}"
-        self.root.ids.settings_scr.ids.webhook_status_lbl.text = text
-        self.show_toast_msg(text, is_error=not ok)
+
+        def finish(dt):
+            if callback is not None:
+                callback(text)
+            self.show_toast_msg(text, is_error=not ok)
+
+        Clock.schedule_once(finish)
 
     def refresh_settings_view(self):
         auto_start_sw = self.root.ids.settings_scr.ids.auto_start_sw
@@ -893,17 +968,20 @@ class OpenSmsApp(MDApp):
 
     def reset_settings(self, instance=None):
         defaults = settingsSvc.default_settings()
-        default_webhook = defaults["webhook"]
-        form = {
+        payload = {
             "port": defaults["port"],
             "boot": defaults["boot"],
-            "webhook": {
-                **default_webhook,
-                "backoff": list(default_webhook["backoff"]),
-            },
+            "webhook_delivery": defaults["webhook_delivery"],
+            "webhooks": [],
         }
-        if not self.persist_settings_form(form):
+        try:
+            saved = settingsSvc.save_settings(self.app_config, payload)
+        except settingsSvc.SettingsValidationError as exc:
+            Clock.schedule_once(
+                lambda dt: self.show_toast_msg(str(exc), is_error=True)
+            )
             return
+        self.apply_persisted_settings(saved)
         print("Settings reset has been done!")
         Clock.schedule_once(lambda dt: self.show_toast_msg("Settings reset has been done!"))
 

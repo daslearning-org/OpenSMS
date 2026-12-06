@@ -2,7 +2,7 @@
 
 OpenSMS was outbound-only: a sticky foreground service on Android runs the FastAPI sender and survives the UI being closed. To forward Inbound SMS, that service registers an `SMS_RECEIVED` receiver at runtime; the receiver writes one spool file per SMS (temp file + rename, so a partial record is never visible), and the service claims each file, persists a Webhook delivery in the Outbox, then acknowledges the file. The Outbox is a single ordered worker with bounded retries. The app deliberately does not become the default SMS app: that role would require handling `SMS_DELIVER` and the whole messaging surface. The receiver never does network I/O, and delivery stays outside the API server so Webhooks work whether or not the HTTP API is running.
 
-**Status**: accepted
+**Status**: accepted (multi-Webhook routing and per-target Outbox lanes supersede parts of this decision in ADR 0003)
 
 ## Considered options
 
